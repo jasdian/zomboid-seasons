@@ -9,9 +9,20 @@ T_REPO=$PWD
 T_ROOT=$(mktemp -d "${PZ_TEST_TMP:-/var/tmp}/pzs-test.XXXXXX")
 FX_NAME=zomboid-open
 FX_PASSWORD=FixturePassword0001
+FX_PORT=27015
+T_PIDS=()
+
+t_kill() {
+    if kill "$1" 2> /dev/null; then
+        wait "$1" 2> /dev/null || :
+    fi
+}
 
 t_exit() {
-    local status=$?
+    local status=$? pid
+    for pid in "${T_PIDS[@]}"; do
+        t_kill "$pid"
+    done
     if [ -n "$T_ROOT" ]; then
         rm -rf -- "$T_ROOT"
     fi
@@ -78,7 +89,7 @@ assert_no_files() {
 write_host_conf() {
     printf '%s\n' '[host]' "install = $FX_INSTALL" "cachedir = $FX_CACHE" "archive_dir = $FX/archive" \
         'stop_timeout = 10' 'start_timeout = 10' 'warn_seconds = 1' '' \
-        '[ini]' 'RCONPort = 27015' "RCONPassword = $FX_PASSWORD" "$@" > "$FX/host.conf"
+        '[ini]' "RCONPort = $FX_PORT" "RCONPassword = $FX_PASSWORD" "$@" > "$FX/host.conf"
     chmod 0600 "$FX/host.conf"
 }
 
@@ -90,14 +101,83 @@ make_fixture() {
     FX_PRESET=$FX_INSTALL/media/lua/shared/Sandbox/Apocalypse.lua
     FX_WORLD=$FX_CACHE/Saves/Multiplayer/$FX_NAME
     FX_LIVE_INI=$FX_CACHE/Server/$FX_NAME.ini
-    export FX_WORLD FX_LIVE_INI
-    mkdir -p "${FX_PRESET%/*}" "$FX_CACHE/db" "$FX_CACHE/Server"
+    FX_LIVE_SANDBOX=$FX_CACHE/Server/${FX_NAME}_SandboxVars.lua
+    FX_MOD=$FX_INSTALL/media/lua/server/ZomboidSeasons
+    export FX_WORLD FX_LIVE_INI FX_LIVE_SANDBOX FX_MOD
+    mkdir -p "${FX_PRESET%/*}" "$FX_CACHE/db" "$FX_CACHE/Server" "$FX_INSTALL/jre64/bin"
+    printf '#!/usr/bin/env bash\nexec python3 %q "$@"\n' "$T_REPO/tests/fake_rcon.py" > "$FX_INSTALL/jre64/bin/java"
+    chmod 0755 "$FX_INSTALL/jre64/bin/java"
     cp "$T_REPO/tests/fixtures/preset-mini.lua" "$FX_PRESET"
     cp -R "$T_REPO/config" "$FX/config"
     : > "$FX_CACHE/db/$FX_NAME.db"
     write_host_conf "${@:2}"
     export PZ_HOST_CONF=$FX/host.conf
     export PZ_CONF_DIR=$FX/config
+}
+
+free_port() {
+    python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+lock_status() {
+    local status=0
+    flock -n -E 75 "$1" true || status=$?
+    printf '%s' "$status"
+}
+
+tree_hash() {
+    (
+        cd "$1" || exit 1
+        find . -print | LC_ALL=C sort
+        find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+    )
+}
+
+start_server() {
+    "$T_REPO/scripts/pzs" run > "$FX/server.out" 2> "$FX/server.err" < /dev/null &
+    SERVER_PID=$!
+    T_PIDS+=("$SERVER_PID")
+}
+
+stop_server() {
+    t_kill "$SERVER_PID"
+}
+
+server_loop() {
+    local child='' status
+    trap - EXIT
+    trap 'if [ -n "$child" ]; then t_kill "$child"; fi; exit 0' TERM
+    while [ ! -e "$FX/stop-loop" ]; do
+        "$T_REPO/scripts/pzs" run >> "$FX/server.out" 2>> "$FX/server.err" < /dev/null &
+        child=$!
+        status=0
+        wait "$child" || status=$?
+        [ "$status" -ne 78 ] || break
+        sleep 2
+    done
+}
+
+start_loop() {
+    server_loop &
+    LOOP_PID=$!
+    T_PIDS+=("$LOOP_PID")
+}
+
+stop_loop() {
+    : > "$FX/stop-loop"
+    t_kill "$LOOP_PID"
+}
+
+wait_ready() {
+    local _
+    for _ in $(seq 100); do
+        run_pzs rcon players
+        if [ "$T_STATUS" -eq 0 ]; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    fail "the server is not ready: $(cat "$T_ROOT/stderr" "$FX/server.out" "$FX/server.err")"
 }
 
 utc_at() {

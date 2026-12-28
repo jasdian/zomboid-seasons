@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Usage: pzs render --out DIR [--week N] | check --rendered DIR | week [--at N]
+"""Usage: pzs render --out DIR [--week N] | check --rendered DIR | check --live | week [--at N]
        | season-init [--season N] [--start UTC] | paths
+       | rcon WORD... | stop | run [--print] [--first-start] | tick [--dry-run]
 """
 import argparse
 import calendar
 import configparser
+import fcntl
 import hashlib
 import os
 import re
+import socket
 import stat
+import struct
 import sys
 import tempfile
 import time
@@ -32,6 +36,18 @@ HOST_DEFAULTS = {"state_dir": None, "xmx": "8g", "steam": "1", "bind_ip": "", "s
                  "start_timeout": "600", "warn_seconds": "300", "java_opts": ""}
 PRESET_PATH = ("media", "lua", "shared", "Sandbox", "Apocalypse.lua")
 INVARIANT = "ini must hold Open=true and an empty Password="
+MOD_PATH = ("media", "lua", "server", "ZomboidSeasons")
+MOD_FILES = ("Main.lua", "Config.lua", "KillTracker.lua")
+SECRET_KEYS = ("RCONPassword", "Password")
+JAVA_ENV = ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")
+RCON_AUTH = 3
+RCON_COMMAND = 2
+RCON_AUTH_REPLY = 2
+RCON_REPLY = 0
+RCON_TIMEOUT = 10
+RCON_QUIET = 2
+RCON_LIMIT = 1 << 20
+READY_INTERVAL = 5
 
 
 class Fail(Exception):
@@ -70,9 +86,12 @@ def write_atomic(path, text):
             os.unlink(partial)
 
 
+def repo_dir():
+    return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
 def conf_dir():
-    repo = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-    return os.environ.get("PZ_CONF_DIR", os.path.join(repo, "config"))
+    return os.environ.get("PZ_CONF_DIR", os.path.join(repo_dir(), "config"))
 
 
 def host_path():
@@ -221,6 +240,7 @@ def layout(host, name):
         "SERVER_DIR": os.path.join(cache, "Server"),
         "LIVE_INI": os.path.join(cache, "Server", name + ".ini"),
         "LIVE_SANDBOX": os.path.join(cache, "Server", name + "_SandboxVars.lua"),
+        "ACCOUNT_DB": os.path.join(cache, "db", name + ".db"),
     }
 
 
@@ -349,6 +369,348 @@ def sandbox_for(folder, host, open_conf, week):
     return render_sandbox(preset, rows, week, path), hashlib.sha256(preset).hexdigest()
 
 
+def week_now(paths, open_conf):
+    return current_week(load_state(paths["STATE"])[2], time.time(), open_conf["season_weeks"])
+
+
+def rcon_packet(number, kind, body):
+    data = struct.pack("<ii", number, kind) + body.encode("utf-8") + b"\x00\x00"
+    return struct.pack("<i", len(data)) + data
+
+
+def rcon_split(buffer):
+    while len(buffer) >= 4:
+        size = struct.unpack_from("<i", buffer)[0]
+        if not 10 <= size <= RCON_LIMIT:
+            raise Fail(4, "rcon: bad packet")
+        if len(buffer) < 4 + size:
+            return
+        number, kind = struct.unpack_from("<ii", buffer, 4)
+        body = bytes(buffer[12:2 + size])
+        del buffer[:4 + size]
+        yield number, kind, body
+
+
+def rcon_send(host_ini, command):
+    buffer = bytearray()
+    reply = bytearray()
+    try:
+        with socket.create_connection(("127.0.0.1", int(host_ini["RCONPort"])), timeout=RCON_TIMEOUT) as link:
+            link.sendall(rcon_packet(1, RCON_AUTH, host_ini["RCONPassword"]))
+            answer = None
+            while answer is None:
+                chunk = link.recv(4096)
+                if not chunk:
+                    raise Fail(4, "rcon: connection closed during auth")
+                buffer += chunk
+                for number, kind, _ in rcon_split(buffer):
+                    if kind == RCON_AUTH_REPLY:
+                        answer = number
+            if answer != 1:
+                raise Fail(4, "rcon: auth refused")
+            link.sendall(rcon_packet(2, RCON_COMMAND, command))
+            link.settimeout(RCON_QUIET)
+            try:
+                while True:
+                    chunk = link.recv(4096)
+                    if not chunk:
+                        break
+                    buffer += chunk
+                    for _, kind, body in rcon_split(buffer):
+                        if kind == RCON_REPLY:
+                            reply += body
+            except (socket.timeout, ConnectionError):
+                pass
+    except OSError as err:
+        raise Fail(4, "rcon: %s" % (err.strerror or err))
+    return reply.decode("utf-8", "replace")
+
+
+def take_lock(path, blocking):
+    handle = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(handle)
+        return None
+    return handle
+
+
+def server_running(path):
+    try:
+        handle = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(handle)
+    return False
+
+
+def wait(seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+
+def stop_server(host, host_ini, paths):
+    if not server_running(paths["SERVER_LOCK"]):
+        return False
+    try:
+        rcon_send(host_ini, "quit")
+    except Fail as err:
+        raise Fail(4, "stop: FAIL %s" % err.message)
+    deadline = time.monotonic() + host["stop_timeout"]
+    while server_running(paths["SERVER_LOCK"]):
+        if time.monotonic() >= deadline:
+            raise Fail(4, "stop: FAIL server.lock still held")
+        time.sleep(1)
+    return True
+
+
+def java_argv(host, name):
+    argv = [os.path.join(host["install"], "jre64", "bin", "java"), "-cp", "./:./projectzomboid.jar",
+            "-Djava.awt.headless=true", "--enable-native-access=ALL-UNNAMED",
+            "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED", "-Xms" + host["xmx"], "-Xmx" + host["xmx"],
+            "-XX:+UseZGC", "-XX:+ExitOnOutOfMemoryError", "-Dzomboid.steam=" + host["steam"], "-Dzomboid.znetlog=1",
+            "-Drconlo", "-Djava.library.path=./:./natives/", "-XX:-OmitStackTraceInFastThrow",
+            "-Djava.security.egd=file:/dev/urandom"]
+    argv += host["java_opts"].split()
+    argv += ["zombie/network/GameServer", "-cachedir=" + host["cachedir"], "-servername", name]
+    if host["bind_ip"]:
+        argv += ["-ip", host["bind_ip"]]
+    return argv
+
+
+def settle_reset(paths):
+    if not os.path.lexists(paths["STATE_NEXT"]):
+        return
+    if os.path.lexists(paths["WORLD"]):
+        os.unlink(paths["STATE_NEXT"])
+        print("run: reset undone (world present)")
+    else:
+        os.replace(paths["STATE_NEXT"], paths["STATE"])
+        print("run: reset finished (world absent)")
+
+
+def sync_mod(install, mod):
+    target = os.path.join(install, *MOD_PATH)
+    if os.path.lexists(target) and (os.path.islink(target) or not os.path.isdir(target)
+                                    or not set(os.listdir(target)) <= set(MOD_FILES)):
+        raise Fail(1, "unknown files in %s; move the folder away" % target)
+    if mod == "on":
+        source = os.path.join(repo_dir(), "mod", "ZomboidSeasons", *MOD_PATH)
+        texts = [(name, read_text(os.path.join(source, name), "mod file")) for name in MOD_FILES]
+        os.makedirs(target, exist_ok=True)
+        for name, text in texts:
+            write_atomic(os.path.join(target, name), text)
+    elif os.path.isdir(target):
+        for name in MOD_FILES:
+            if os.path.lexists(os.path.join(target, name)):
+                os.unlink(os.path.join(target, name))
+        os.rmdir(target)
+
+
+def read_live(paths, key, label):
+    return read_bytes(paths[key], label).decode("utf-8", "replace")
+
+
+def keeps_sandbox(paths):
+    return (os.path.exists(os.path.join(paths["WORLD"], "map_t.bin")) and os.path.isfile(paths["LIVE_SANDBOX"])
+            and parse_live_sandbox(read_live(paths, "LIVE_SANDBOX", "live sandbox")).get("VERSION") == "6")
+
+
+def write_live_sandbox(folder, host, open_conf, paths):
+    try:
+        week = week_now(paths, open_conf)
+        text = sandbox_for(folder, host, open_conf, week)[0]
+    except Fail as err:
+        if not keeps_sandbox(paths):
+            raise
+        print("run: WARN sandbox kept as is: %s" % err.message)
+        return "unknown"
+    write_atomic(paths["LIVE_SANDBOX"], text)
+    return week
+
+
+def launch(args):
+    folder = conf_dir()
+    host, host_ini = load_host(host_path())
+    open_conf = load_open(folder)
+    load_template(folder)
+    load_rows(folder, open_conf["season_weeks"])
+    name = open_conf["server_name"]
+    argv = java_argv(host, name)
+    if args.print_only:
+        print("\n".join(argv))
+        return 0
+    paths = layout(host, name)
+    os.makedirs(host["state_dir"], mode=0o700, exist_ok=True)
+    reset_lock = take_lock(paths["RESET_LOCK"], True)
+    server_lock = take_lock(paths["SERVER_LOCK"], False)
+    if server_lock is None:
+        raise Fail(75, "run: refused: server.lock is held; a server already runs")
+    settle_reset(paths)
+    if not args.first_start and not os.path.exists(paths["ACCOUNT_DB"]):
+        raise Fail(1, "no account db; do the first start by hand: pzs run --first-start")
+    if not os.path.lexists(paths["STATE"]) and not os.path.lexists(paths["WORLD"]):
+        start = time.strftime(UTC_FORMAT, time.gmtime())
+        write_atomic(paths["STATE"], "season=1\nstart=%s\n" % start)
+        print("run: new season state season=1 start=%s" % start)
+    sync_mod(host["install"], open_conf["mod"])
+    os.makedirs(paths["SERVER_DIR"], mode=0o700, exist_ok=True)
+    write_atomic(paths["LIVE_INI"], ini_for(folder, host, host_ini, open_conf))
+    week = write_live_sandbox(folder, host, open_conf, paths)
+    os.close(reset_lock)
+    os.set_inheritable(server_lock, True)
+    print("run: exec java week=%s mod=%s" % (week, open_conf["mod"]))
+    sys.stdout.flush()
+    os.chdir(host["install"])
+    libraries = "%s:%s" % (os.path.join(host["install"], "natives"), os.path.join(host["install"], "jre64", "lib"))
+    env = dict(os.environ, LD_LIBRARY_PATH=libraries, LD_PRELOAD="libjsig.so")
+    for key in JAVA_ENV:
+        env.pop(key, None)
+    os.execve(argv[0], argv, env)
+
+
+def cmd_run(args):
+    try:
+        return launch(args)
+    except Fail as err:
+        if err.code == 75:
+            raise
+        raise Fail(78, "run: refused: %s" % err.message)
+    except OSError as err:
+        raise Fail(78, "run: refused: %s: %s" % (err.filename, err.strerror))
+
+
+def targets(folder, host, host_ini, open_conf):
+    week = week_now(layout(host, open_conf["server_name"]), open_conf)
+    ini = parse_live_ini(ini_for(folder, host, host_ini, open_conf))
+    sandbox = parse_live_sandbox(sandbox_for(folder, host, open_conf, week)[0])
+    return week, ini, sandbox
+
+
+def live_differences(paths, ini, sandbox):
+    return (compare(ini, parse_live_ini(read_live(paths, "LIVE_INI", "live ini")))
+            + compare(sandbox, parse_live_sandbox(read_live(paths, "LIVE_SANDBOX", "live sandbox"))))
+
+
+def change_text(key, live, target):
+    if key in SECRET_KEYS:
+        return "%s: differs" % key
+    return "%s: %s -> %s" % (key, "absent" if live is None else live, target)
+
+
+def report_changes(differences):
+    for key, live, target in differences:
+        if live is None:
+            print("tick: key not known to the game: %s" % key)
+        else:
+            print("tick: change %s" % change_text(key, live, target))
+
+
+def wait_ready(host, host_ini):
+    deadline = time.monotonic() + host["start_timeout"]
+    while True:
+        try:
+            rcon_send(host_ini, "players")
+            return
+        except Fail as err:
+            if time.monotonic() >= deadline:
+                raise Fail(4, "tick: FAIL %s" % err.message)
+        wait(min(READY_INTERVAL, max(0, deadline - time.monotonic())))
+
+
+def cmd_tick(args):
+    folder = conf_dir()
+    try:
+        host, host_ini = load_host(host_path())
+        open_conf = load_open(folder)
+        paths = layout(host, open_conf["server_name"])
+        load_state(paths["STATE"])
+    except Fail as err:
+        raise Fail(3, err.message)
+    week, ini, sandbox = targets(folder, host, host_ini, open_conf)
+    if not server_running(paths["SERVER_LOCK"]):
+        print("tick: server not running; the next start applies week %d" % week)
+        return 0
+    if args.dry_run:
+        differences = live_differences(paths, ini, sandbox)
+        report_changes(differences)
+        print("tick: dry-run, nothing done" if differences else "tick: week=%d no change" % week)
+        return 0
+    wait_ready(host, host_ini)
+    week, ini, sandbox = targets(folder, host, host_ini, open_conf)
+    differences = live_differences(paths, ini, sandbox)
+    if not differences:
+        print("tick: week=%d no change" % week)
+        return 0
+    report_changes(differences)
+    if all(live is None for _, live, _ in differences):
+        return 1
+    try:
+        rcon_send(host_ini, 'servermsg "Server restarts in %d minutes: settings change"' % (host["warn_seconds"] // 60))
+    except Fail as err:
+        raise Fail(4, "tick: FAIL %s" % err.message)
+    wait(host["warn_seconds"])
+    stop_server(host, host_ini, paths)
+    wait_ready(host, host_ini)
+    week, ini, sandbox = targets(folder, host, host_ini, open_conf)
+    differences = live_differences(paths, ini, sandbox)
+    if not differences:
+        print("tick: restarted")
+        return 0
+    for difference in differences:
+        print("check: DIFF %s" % change_text(*difference))
+    return 1
+
+
+def cmd_rcon(args):
+    if not args.words:
+        raise Fail(2, "rcon: no command words")
+    reply = rcon_send(load_host(host_path())[1], " ".join(args.words))
+    if reply:
+        sys.stdout.write(reply if reply.endswith("\n") else reply + "\n")
+    return 0
+
+
+def cmd_stop(args):
+    host, host_ini = load_host(host_path())
+    paths = layout(host, load_open(conf_dir())["server_name"])
+    print("stop: stopped" if stop_server(host, host_ini, paths) else "stop: not running")
+    return 0
+
+
+def check_live(folder, open_conf):
+    host, host_ini = load_host(host_path())
+    paths = layout(host, open_conf["server_name"])
+    week, ini, sandbox = targets(folder, host, host_ini, open_conf)
+    try:
+        live_ini = parse_live_ini(read_live(paths, "LIVE_INI", "live ini"))
+        differences = live_differences(paths, ini, sandbox)
+    except Fail as err:
+        print("check: FAIL %s" % err.message)
+        return 1
+    lines = ["check: FAIL the live ini must hold %s=%s" % (key, wanted)
+             for key, _, wanted in compare({"Open": "true", "Password": ""}, live_ini)]
+    target = os.path.join(host["install"], *MOD_PATH)
+    if open_conf["mod"] == "on":
+        tied = os.path.isdir(target) and sorted(os.listdir(target)) == sorted(MOD_FILES)
+    else:
+        tied = not os.path.lexists(target)
+    if not tied:
+        lines.append("check: FAIL mod folder does not match mod=%s: %s" % (open_conf["mod"], target))
+    if os.path.lexists(os.path.join(paths["WORLD"], "map_sand.bin")):
+        lines.append("check: FAIL map_sand.bin is present in the world: %s" % paths["WORLD"])
+    lines += ["check: DIFF %s" % change_text(*difference) for difference in differences]
+    print("\n".join(lines) if lines else "check: OK live matches week %d" % week)
+    return 1 if lines else 0
+
+
 def check_week(option, week, open_conf):
     if week is not None and not 1 <= week <= open_conf["season_weeks"]:
         raise Fail(2, "%s must be 1 to %d" % (option, open_conf["season_weeks"]))
@@ -406,7 +768,10 @@ def check_rendered(folder, open_conf):
 
 
 def cmd_check(args):
-    reason = check_rendered(args.rendered, load_open(conf_dir()))
+    folder = conf_dir()
+    if args.live:
+        return check_live(folder, load_open(folder))
+    reason = check_rendered(args.rendered, load_open(folder))
     print("check: OK" if reason is None else "check: FAIL %s" % reason)
     return 0 if reason is None else 1
 
@@ -484,6 +849,7 @@ def build_parser():
     check = commands.add_parser("check", allow_abbrev=False)
     target = check.add_mutually_exclusive_group(required=True)
     target.add_argument("--rendered", metavar="DIR")
+    target.add_argument("--live", action="store_true")
     check.set_defaults(run=cmd_check)
     week = commands.add_parser("week", allow_abbrev=False)
     week.add_argument("--at", type=int)
@@ -494,10 +860,23 @@ def build_parser():
     init.set_defaults(run=cmd_season_init)
     paths = commands.add_parser("paths", allow_abbrev=False)
     paths.set_defaults(run=cmd_paths)
+    rcon = commands.add_parser("rcon", allow_abbrev=False)
+    rcon.add_argument("words", nargs=argparse.REMAINDER, metavar="WORD")
+    rcon.set_defaults(run=cmd_rcon)
+    stop = commands.add_parser("stop", allow_abbrev=False)
+    stop.set_defaults(run=cmd_stop)
+    run = commands.add_parser("run", allow_abbrev=False)
+    run.add_argument("--print", dest="print_only", action="store_true")
+    run.add_argument("--first-start", action="store_true")
+    run.set_defaults(run=cmd_run)
+    tick = commands.add_parser("tick", allow_abbrev=False)
+    tick.add_argument("--dry-run", action="store_true")
+    tick.set_defaults(run=cmd_tick)
     return parser
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)
     args = build_parser().parse_args()
     try:
         return args.run(args)
