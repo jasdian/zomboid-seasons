@@ -1,74 +1,65 @@
 # CLAUDE.md
 
-## Project Overview
+## Project overview
 
-Rust backend for a seasonal Project Zomboid server with Ethereum payment integration. Manages player registrations, promo codes, automated 90-day season rotation, and ETH payment verification. Single access tier: pay = whitelisted immediately.
+A fully open, seasonal Project Zomboid server (Build 42.23). Any player joins with a name and a password
+of their own choice. The repo holds the server config, one command-line tool, one reset script and an
+optional Lua mod. It opens no network port of its own. Another variant of this project lives on `main`.
 
-## Tech Stack
+## Layout
 
-- **Language:** Rust (latest stable)
-- **Web framework:** Axum (async HTTP on Tokio)
-- **Database:** SQLite via sqlx (async, compile-time checked queries)
-- **Blockchain:** Alloy (Ethereum RPC client)
-- **Server control:** RCON protocol to PZ dedicated server
-- **Logging:** `tracing` + `tracing-subscriber` with JSON output
-- **Dev environment:** Nix (`nix-shell` to enter)
+| Path | Content |
+|---|---|
+| `config/open.conf` | server name, mod switch, automatic reset switch, season length |
+| `config/server.ini` | the server ini keys that this repo sets |
+| `config/sandbox.conf` | sandbox rows `week key value`; a row of a later week changes the value in that week |
+| `config/host.conf.example` | example of the host file, which is never tracked |
+| `scripts/pzs` | python3, standard library only: render, check, week, tick, rcon, run, stop, season-init, paths |
+| `scripts/season-reset.sh` | the season reset |
+| `scripts/gate.sh` | the one gate |
+| `systemd/` | the server unit, the daily tick service and its timer |
+| `mod/ZomboidSeasons/` | the kill counter mod, not installed while `mod=off` |
+| `tests/` | one test file for each part, plus the fake game parts that the tests use |
+| `docs/RUNBOOK.md` | install, daily work, reset, way back |
 
-## Build Commands
+## Commands
 
 ```bash
 nix-shell
-cargo build
-cargo run
-cargo build --release --no-default-features --target x86_64-unknown-linux-musl
-cargo test
-cargo clippy --all-targets --all-features -- -D warnings
-cargo fmt --all -- --check
+PZ_GAME_DIR=<game dir> scripts/gate.sh
+bash tests/t_render.sh
 ```
 
-## Architecture
+Run the gate before each commit. Judge it by its exit code. `PZ_GAME_DIR` is the folder that holds
+`media/lua/shared/Sandbox/Apocalypse.lua`. The tests start no real server and need no network.
 
-### Key Domain Concepts
+## Invariants
 
-- **Single access tier:** Pay -> whitelisted immediately. No spectator system.
-- **Carry-forward:** Top zombie killers earn free registration in the next season (configurable count). Everyone else must re-register and pay.
-- **Payment matching:** Single deposit address + unique wei offset per registration.
-- **Password:** PZ whitelist requires username+password. Stored AES-256-GCM encrypted at rest in DB; decrypted only when needed for RCON commands. Key configured via `database.encryption_key` (base64 of 32 bytes).
-- **Season rotation:** Every 90 days. Stop server -> archive save dir as .tar.gz -> create new season -> carry forward top killers -> delete save dir (PZ auto-generates) -> update .ini -> restart.
+- The rendered ini holds `Open=true` and an empty `Password=`. `pzs render` and `pzs run` refuse any other value.
+- `mod=on` and `DoLuaChecksum=false` belong together, and `pzs` derives the second from the first. An extra
+  Lua file on the server changes the Lua checksum, and the game then kicks each normal client.
+- Only `pzs run` writes the live config, and only while it holds `server.lock`. The server start is the
+  step that applies a change. A change on a running server needs `pzs stop`; systemd starts it again.
+- The reset deletes a world only after the archive passed three proofs: `gzip -t`, an equal member list and
+  `tar -d` against the world. The world is renamed before it is deleted.
+- `season.state.next` exists only between the proof and the end of the commit step. `pzs run` finishes or
+  undoes a half reset from it.
+- There is no FIFO and no socket unit. Commands reach the server through RCON on 127.0.0.1. A command to a
+  stopped server fails at once, so no old command waits for the next start.
+- A missing or corrupt input is reported with exit 3. No command guesses the season week.
+- Week values are absolute, so a second run changes nothing.
 
-### Background Services
+## Facts of the game (42.23.0)
 
-1. **ETH payment poller** (~15s): scans new blocks for matching transfers, whitelists on confirm
-2. **Season rotation scheduler** (check every 60s): 90-day trigger
-3. **Registration expiry cleanup** (10min): marks stale AwaitingPayment as Expired
+- The server writes `<name>.ini` and `<name>_SandboxVars.lua` again at each start. Compare parsed values, never bytes.
+- The sandbox file needs `VERSION = 6`. Without it the game reads `DayLength = 9` as real time.
+- `ResetID`, `ServerPlayerID` and `Seed` come from the live ini. The game makes them.
+- `getFileReader` and `getFileWriter` throw for Lua files inside the game folder. The mod keeps its state in ModData.
+- Accounts, bans and roles are in `<cachedir>/db/<name>.db`. A reset keeps that file.
+- `-adminpassword` shows the password in the process list and in the output. Never use it.
 
-### API Structure
+## House rules
 
-- **Public:** `POST /api/register`, `GET /api/season`, `GET /api/seasons`, `GET /api/register/{id}`, `GET /api/saves/{season_id}`
-- **Admin** (bearer token): `POST/GET/DELETE /api/admin/promo`, `POST /api/admin/rotate`, `GET /api/admin/registrations`, `DELETE /api/admin/registrations/{id}`
-
-### Database Tables
-
-Three tables: `seasons` (id, status, dates, save_path), `registrations` (UUID id, season_id, zomboid_username, zomboid_password, eth_address, tx_hash, promo_code, status, amount_wei, timestamps), `promo_codes` (code, discount_percent, max_uses, times_used, active, timestamps).
-
-### PZ Server Management
-
-- RCON commands: `adduser "user" "pass"`, `removeuserfromwhitelist "user"`, `setaccesslevel "user" "admin|moderator|overseer|gm|observer|none"`, `save`, `quit`, `help`
-- Admin promotion: `./scripts/rcon.sh 'setaccesslevel "USERNAME" "admin"'`. Access level lives in `~/Zomboid/db/<server_name>.db` (outside save dir), so it survives rotation for any username that also carries forward.
-- Config: `~/Zomboid/Server/<server_name>.ini` (update `PublicName=`)
-- Saves: `~/Zomboid/Saves/Multiplayer/<server_name>/` (directory, not single file)
-- Wipe: delete save directory, PZ generates new world on next start
-- **Server-side Lua:** Deployed directly into PZ's `~/pzserver/media/lua/server/ZomboidSeasons/` (not via `Mods=`, which forces clients to install). Rotation code strips `ZomboidSeasons` from `Mods=` if present.
-- **PZ Lua file sandbox:** `getFileWriter`/`getFileReader` resolve paths relative to `~/Zomboid/Lua/`. Mod data files (kills.json, drops_*.json, config.json) live under `~/Zomboid/Lua/ZomboidSeasons/`. Never use absolute paths in Lua mod file I/O.
-
-## Deployment
-
-- Backend runs as dedicated user with sudoers permission for `zomboid.service`
-- Config in TOML format
-- Logs via `journalctl -u zomboid-seasons -o json | jq`
-
-### Known Issue: FIFO Stale Command Loop
-
-The PZ server reads stdin from a FIFO pipe (`zomboid.control`) managed by `zomboid.socket`. The `ExecStop` writes `save` then `quit` to this FIFO. If the server has already exited when `ExecStop` runs (crash, manual kill), those commands remain buffered in the pipe. On next start, the server reads the stale `save`/`quit` and immediately shuts down, creating a restart loop.
-
-**Fix:** Stop both units, delete the FIFO, restart: `systemctl stop zomboid.service && systemctl stop zomboid.socket && rm -f /home/pzuser/pzserver/zomboid.control && systemctl start zomboid.socket && systemctl start zomboid.service`
+- ASCII punctuation only. No comments in code, except a short usage header in a script.
+- No secret, no IP address except 127.0.0.1 and 0.0.0.0, and no real host name in a tracked file.
+- `host.conf` stays on the host with mode 0600.
