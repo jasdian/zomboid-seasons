@@ -18,7 +18,8 @@ The game data is in `/home/pzuser/Zomboid`. The server name is `zomboid-open`. C
 
 **Not proven yet.** Nobody has tested these points:
 
-- The file layout of the dedicated server. The start command comes from the client copy of the game.
+- The start command on the dedicated server. The tools take it from the file `ProjectZomboid64.json` of the install.
+  The test server on the developer host used the client copy of the game.
 - The effect in play of the changes in weeks 5, 6 and 9.
 - The Steam mode (`steam = 1`), and thus `MaxAccountsPerUser` and `banid`.
 - A run under systemd as `pzuser` on this host.
@@ -134,12 +135,14 @@ Do these steps one time, in this order.
 
     ```bash
     cd /home/pzuser/pzserver
-    ls -d jre64/bin/java jre64/lib/libjsig.so natives projectzomboid.jar media/lua/shared/Sandbox/Apocalypse.lua
+    ls -d jre64/bin/java jre64/lib/libjsig.so linux64 ProjectZomboid64.json media/lua/shared/Sandbox/Apocalypse.lua
+    grep -A 4 -e mainClass ProjectZomboid64.json
     grep -i betakey steamapps/appmanifest_380870.acf
     cd /home/pzuser/zomboid-seasons
     ```
 
-    `ls` prints five names and no error. `grep` prints nothing, or a line with an empty value or `public`.
+    `ls` prints five names and no error. The first `grep` shows the class `zombie/network/GameServer` and a class path with
+    `projectzomboid.jar`. The second `grep` prints nothing, or a line with an empty value or `public`.
     A different branch name means that Steam still holds the old branch. Then stop here.
 
 12. **root**: Make the host file and put a new RCON password in it.
@@ -182,16 +185,17 @@ Do these steps one time, in this order.
 
     You see a line that starts with `render: week=1`, then `check: OK`.
 
-16. **pzuser**: Compare the start command with the start script of the install.
+16. **pzuser**: Compare the start command with the files of the install.
 
     ```bash
     scripts/pzs run --print
+    cat /home/pzuser/pzserver/ProjectZomboid64.json
     cat /home/pzuser/pzserver/start-server.sh
     ```
 
-    The `-cp` value, the `-Djava.library.path` value and the class `zombie/network/GameServer` are equal in both.
-    The memory, `-Dzomboid.steam`, `-Drconlo`, `-XX:+ExitOnOutOfMemoryError`, `-cachedir` and `-servername` can differ.
-    If the class path or the class differs, stop here. The start command in `scripts/pzs` then needs a change.
+    The `-cp` value holds the entries of `classpath`. The words of `vmArgs` are there, except the memory and `-Dzomboid.steam`.
+    The last line is the library path. It holds each folder that `LD_LIBRARY_PATH` names in `start-server.sh` and that exists.
+    If a folder is missing in that line, stop here. The function `java_layout` in `scripts/pzs` then needs a change.
 
 17. **root**: Open the two game ports. Do not open the RCON port (27015). If you use a different firewall, set the same rules there.
 
@@ -327,7 +331,7 @@ If they differ, it warns the players, waits 5 minutes and restarts the server on
    journalctl -u zomboid-open -u zomboid-open-tick --since yesterday
    ```
 
-   A good day shows one `season-reset: not due` line and one `tick:` line. The log can hold the RCON password. Do not publish it.
+   A good day shows one `season-reset: not due` line and one `tick:` line. The log holds names and addresses of players. Do not publish it.
 
 6. **root**: Look at the disk. The game keeps up to 5 copies of the world from its starts, and the archives stay until you remove them.
 
@@ -349,7 +353,10 @@ If they differ, it warns the players, waits 5 minutes and restarts the server on
    scripts/pzs tick --dry-run
    ```
 
-   You see one `tick: change` line for each value that you changed.
+   You see one `tick: change` line for each value that you changed in `server.ini` or `sandbox.conf`, and for `mod`.
+   There is no line for `auto_reset` and `season_weeks`. They apply at once, so stop here for these two.
+   There is no line for `parts` in the mod. It applies at the next start.
+   For `server_name`, use the procedure "Change the server name" below in place of these steps.
 
 3. **pzuser**: Warn the players and restart the server. systemd starts it again with the new values.
 
@@ -385,7 +392,7 @@ If they differ, it warns the players, waits 5 minutes and restarts the server on
 
 | Default in force | File | Line | Effect of a different value |
 |---|---|---|---|
-| Any new name can join | none | none | `AutoCreateUserInWhiteList` does not exist in 42.23. The tools refuse this key. |
+| A new name needs no approval | none | none | `AutoCreateUserInWhiteList` does not exist in 42.23. The tools refuse this key. |
 | Mod off | `config/open.conf` | `mod=off` | `on`: one kill line per game day in the log. The game then no longer finds changed client Lua files. |
 | Mod part: kill counter | `mod/ZomboidSeasons/media/lua/server/ZomboidSeasons/Config.lua` | `parts = { KillCounter = true }` | `false`: the mod does not count kills. |
 | Starter kit | `config/server.ini` | `SpawnItems=...` | An empty value gives no kit. Do not put a space in the list. |
@@ -400,13 +407,43 @@ If they differ, it warns the players, waits 5 minutes and restarts the server on
 | No fire, except campfires | `config/server.ini` | `NoFire=true` | `false`: a stranger can burn a base. |
 | Sledgehammer only in your own safehouse | `config/server.ini` | `SledgehammerOnlyInSafehouse=true` | `false`: a stranger can break a base. |
 | Server shows in the public list | `config/server.ini` | `Public=true` | `false`: not in the in-game list. With Steam on, it stays in the Steam browser. |
+| Names use ASCII letters only | `config/server.ini` | no line; add `AllowNonAsciiUsername=true` | Players can then use letters such as `L` with a stroke. The admin commands are harder to type. |
 | Server name and save folder | `config/open.conf` | `server_name=zomboid-open` | A new name starts with a new world and no accounts. Read the warning below. |
 | Reset by command | `config/open.conf` | `auto_reset=off` | `on`: the first tick after week 9 runs the season reset without you. |
 
 **Warning.** Do not set `server_name=zomboid-seasons`. The open server then uses the world, the settings and the accounts of
 the paid server. The first reset archives that world and deletes it. The way back then needs the backup in `before-open`.
 
-A new server name has no account database. Stop the service as root, then do the section "First start and admin password" again.
+A player name has 2 to 32 characters. The game refuses the characters `; @ $ , / . ' ? "` and the backslash.
+
+**Change the server name.** The old world, settings and accounts stay on the disk.
+
+1. **root**: Stop the timer and the server.
+
+   ```bash
+   systemctl stop zomboid-open-tick.timer zomboid-open-tick.service zomboid-open.service
+   ```
+
+2. **pzuser**: Move the season state away. Without this step, the new world starts in the week of the old season.
+
+   ```bash
+   mv /home/pzuser/Zomboid/pzs-state/season.state /home/pzuser/season.state.old-name
+   git pull --ff-only
+   ```
+
+   `git pull` brings the new `server_name`.
+
+3. Do steps 1 to 6 of the section "First start and admin password". The new name has no account database.
+4. **root**: Start the server and the timer.
+
+   ```bash
+   systemctl start zomboid-open.service zomboid-open-tick.timer
+   ```
+
+   `scripts/pzs rcon players` answers after some minutes.
+
+**The game refuses a value.** The tick shows `check: DIFF <key>: <live> -> <target>` after its restart. The value is
+outside the range of the game. The tick does not restart again for the same value. Correct the value in `config/`.
 
 **The server does not start.**
 
@@ -563,11 +600,13 @@ A failure prints `season-reset: FAIL step=<step> code=<n>: <text>`. The world is
    install -d -m 0700 /home/pzuser/replaced
    mv /home/pzuser/Zomboid/Saves/Multiplayer/zomboid-open /home/pzuser/replaced/zomboid-open
    mv /home/pzuser/Zomboid/pzs-state/season.state /home/pzuser/replaced/season.state
+   sed -i '/^ResetID=/d' /home/pzuser/Zomboid/Server/zomboid-open.ini
    mv /home/pzuser/restore-test/zomboid-open /home/pzuser/Zomboid/Saves/Multiplayer/zomboid-open
    ls /home/pzuser/Zomboid/Saves/Multiplayer/zomboid-open/map_t.bin
    ```
 
-   The last command prints the path of the file.
+   The last command prints the path of the file. The `sed` line removes the world number of the newer season. The game then
+   makes a new number, and each client drops its local copy of the newer world.
 
 3. **pzuser**: Write the state of the old season. A start 8 weeks ago gives week 9.
 
@@ -593,6 +632,7 @@ A failure prints `season-reset: FAIL step=<step> code=<n>: <text>`. The world is
 
 The server has no approval step, so a stranger can always join. These commands are your tools. Run them as **pzuser** in the repo folder.
 Put the complete game command in single quotes. Put a player name in double quotes.
+Never leave out the single quotes. They stop the shell when a player name holds a shell command.
 
 | Task | Command | Reply |
 |---|---|---|
@@ -616,10 +656,11 @@ Put the complete game command in single quotes. Put a player name in double quot
 1. **pzuser**: Read the account database. This command cannot change it.
 
    ```bash
-   sqlite3 -readonly /home/pzuser/Zomboid/db/zomboid-open.db "SELECT username, steamid FROM whitelist WHERE username = 'NAME';"
+   sqlite3 -readonly /home/pzuser/Zomboid/db/zomboid-open.db "SELECT steamid, username FROM whitelist ORDER BY id DESC LIMIT 50;" | cat -v
    ```
 
-   You see `NAME|<Steam ID>`. The second part is empty when the server ran without Steam.
+   You see the 50 newest accounts as `<Steam ID>|NAME`. The first part is empty when the server ran without Steam.
+   Do not type or paste a player name into a different shell command. A name can hold characters that the shell runs.
 
 **Look for accounts without password protection.** The game accepts any password for an account with `authType` 2.
 A changed client can make such an account. The hole is in the game, and this repo cannot close it.
@@ -697,14 +738,15 @@ A client and a server with different game versions cannot play together. Update 
    You can start the existing world in this state. It keeps its last settings file, and the log shows a `run: WARN` line.
    Do not run a season reset before the tools are correct, because a new world cannot start.
 
-7. **pzuser**: Compare the start command with the new start script, as in step 16 of the move.
+7. **pzuser**: Compare the start command with the new files, as in step 16 of the move.
 
    ```bash
    scripts/pzs run --print
+   cat /home/pzuser/pzserver/ProjectZomboid64.json
    cat /home/pzuser/pzserver/start-server.sh
    ```
 
-   The class path and the class are equal in both.
+   The class path, the words of `vmArgs` and the library path agree.
 
 8. **root**: Start the server and the timer.
 

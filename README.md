@@ -49,6 +49,7 @@ Run each command as `pzuser` in the repo folder.
 | `scripts/pzs tick [--dry-run]` | restarts the server when a setting must change; `--dry-run` only shows the changes |
 | `scripts/pzs rcon WORD...` | sends one admin command to the running server |
 | `scripts/pzs run [--print] [--first-start]` | writes the live settings and starts the server; `--print` only shows the start command |
+| `scripts/pzs ready` | waits until the running server answers |
 | `scripts/pzs stop` | saves the world and stops the server; systemd then starts it again |
 | `scripts/pzs season-init [--season N] [--start UTC]` | writes a missing season state file |
 | `scripts/pzs paths` | prints the paths that the reset script uses |
@@ -86,7 +87,7 @@ with `gate: PASS 9 checks.` and has exit code 0.
 
 ## Not proven yet
 
-- The file layout of the dedicated server. The start command comes from the client copy of the game.
+- The start command on the dedicated server. The tools read it from the file `ProjectZomboid64.json` of the install.
 - The effect in play of the changes in weeks 5, 6 and 9.
 - The Steam mode (`steam = 1`).
 - A run under systemd as `pzuser` on the real host.
