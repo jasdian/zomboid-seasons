@@ -107,6 +107,7 @@ make_fixture() {
     mkdir -p "${FX_PRESET%/*}" "$FX_CACHE/db" "$FX_CACHE/Server" "$FX_INSTALL/jre64/bin"
     printf '#!/usr/bin/env bash\nexec python3 %q "$@"\n' "$T_REPO/tests/fake_rcon.py" > "$FX_INSTALL/jre64/bin/java"
     chmod 0755 "$FX_INSTALL/jre64/bin/java"
+    : > "$FX_INSTALL/projectzomboid.jar"
     cp "$T_REPO/tests/fixtures/preset-mini.lua" "$FX_PRESET"
     cp -R "$T_REPO/config" "$FX/config"
     : > "$FX_CACHE/db/$FX_NAME.db"

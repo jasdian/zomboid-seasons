@@ -108,8 +108,12 @@ read_paths
 if ! exec 9>> "$RESET_LOCK"; then
     fail 3 "cannot open $RESET_LOCK"
 fi
+lock_wait=0
+if [ "$DUE_ONLY" -eq 1 ]; then
+    lock_wait=60
+fi
 lock_status=0
-flock -n -E 75 9 || lock_status=$?
+flock -w "$lock_wait" -E 75 9 || lock_status=$?
 if [ "$lock_status" -ne 0 ]; then
     fail "$lock_status" "cannot take $RESET_LOCK; a reset or a server start holds it"
 fi
@@ -215,6 +219,9 @@ fi
 STEP=warn
 server_runs
 if [ "$RUNS" -eq 1 ] && [ "$WARN" -eq 1 ]; then
+    if ! "$PZS" ready; then
+        fail 4 'the server does not answer by RCON'
+    fi
     step warn "the server restarts for a new season in $WARN_SECONDS seconds"
     if ! "$PZS" rcon "servermsg \"Season ends in $((WARN_SECONDS / 60)) minutes\""; then
         fail 4 'cannot warn the players by RCON'
@@ -242,6 +249,12 @@ if [ "$RUNS" -ne 0 ]; then
 fi
 if [ "$ran" -eq 1 ]; then
     STOPPED=1
+    if ! new_size=$(stat -c %s -- "$CONSOLE_LOG"); then
+        fail 4 "cannot read $CONSOLE_LOG"
+    fi
+    if [ "$new_size" -lt "$log_size" ]; then
+        log_size=0
+    fi
     if ! tail -c "+$((log_size + 1))" -- "$CONSOLE_LOG" | grep -cF 'Saving finish' > /dev/null; then
         fail 4 "no 'Saving finish' in $CONSOLE_LOG after the stop"
     fi

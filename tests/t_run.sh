@@ -53,10 +53,11 @@ case_1() {
     run_pzs run --print
     assert_status 0
     printf '%s\n' "$FX_INSTALL/jre64/bin/java" -cp './:./projectzomboid.jar' -Djava.awt.headless=true \
-        --enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED -Xms2g -Xmx2g \
-        -XX:+UseZGC -XX:+ExitOnOutOfMemoryError -Dzomboid.steam=1 -Dzomboid.znetlog=1 -Drconlo \
-        -Djava.library.path=./:./natives/ -XX:-OmitStackTraceInFastThrow -Djava.security.egd=file:/dev/urandom \
-        -Da=1 -Db=2 zombie/network/GameServer "-cachedir=$FX_CACHE" -servername "$FX_NAME" -ip 127.0.0.1 > "$T_ROOT/want"
+        --enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED -XX:+UseZGC \
+        -Dzomboid.znetlog=1 -Djava.library.path=./:./natives/ -XX:-OmitStackTraceInFastThrow \
+        -Djava.security.egd=file:/dev/urandom -Xms2g -Xmx2g -XX:+ExitOnOutOfMemoryError -Dzomboid.steam=1 -Drconlo \
+        -Da=1 -Db=2 zombie/network/GameServer "-cachedir=$FX_CACHE" -servername "$FX_NAME" -ip 127.0.0.1 \
+        "LD_LIBRARY_PATH=$FX_INSTALL/natives:$FX_INSTALL/jre64/lib" > "$T_ROOT/want"
     assert_same "$T_ROOT/want" "$T_ROOT/stdout"
     assert_no_text "$T_ROOT/stdout" "$FX_PASSWORD"
     tree_hash "$FX" > "$T_ROOT/after"
@@ -311,8 +312,139 @@ case_9() {
     assert_line "$T_ROOT/stdout" 'tick: server not running; the next start applies week 5'
 }
 
-for number in 1 2 3 4 5 6 7 8 9; do
+write_launcher() {
+    printf '{"mainClass": "%s", "classpath": ["java/.", "java/projectzomboid.jar"], "vmArgs": [%s]}\n' "$1" \
+        '"-Djava.awt.headless=true", "-Xmx8g", "-Dzomboid.steam=1", "-Djava.library.path=linux64/", "-XX:+UseZGC"' \
+        > "$FX_INSTALL/ProjectZomboid64.json"
+}
+
+case_10() {
+    use_fixture c10
+    write_launcher zombie/network/GameServer
+    rm -- "$FX_INSTALL/projectzomboid.jar"
+    assert_refused "game file missing: $FX_INSTALL/java/projectzomboid.jar"
+    mkdir "$FX_INSTALL/java"
+    : > "$FX_INSTALL/java/projectzomboid.jar"
+    host_set steam 0
+    host_set xmx 3g
+    run_pzs run --print
+    assert_status 0
+    printf '%s\n' "$FX_INSTALL/jre64/bin/java" -cp 'java/.:java/projectzomboid.jar' -Djava.awt.headless=true \
+        -Djava.library.path=linux64/ -XX:+UseZGC -Xms3g -Xmx3g -XX:+ExitOnOutOfMemoryError -Dzomboid.steam=0 -Drconlo \
+        zombie/network/GameServer "-cachedir=$FX_CACHE" -servername "$FX_NAME" \
+        "LD_LIBRARY_PATH=$FX_INSTALL/linux64:$FX_INSTALL:$FX_INSTALL/jre64/lib" > "$T_ROOT/want"
+    assert_same "$T_ROOT/want" "$T_ROOT/stdout"
+    write_launcher zombie/gameStates/MainScreenState
+    : > "$FX_INSTALL/projectzomboid.jar"
+    run_pzs run --print
+    assert_status 0
+    assert_line "$T_ROOT/stdout" './:./projectzomboid.jar'
+    printf '{' > "$FX_INSTALL/ProjectZomboid64.json"
+    assert_refused "not a launcher file: $FX_INSTALL/ProjectZomboid64.json"
+}
+
+case_11() {
+    local _
+    use_fixture c11
+    mkdir -p "$FX_CACHE/pzs-state"
+    exec 8>> "$FX_CACHE/pzs-state/reset.lock"
+    flock -n 8
+    start_server 8>&-
+    sleep 1
+    [ ! -e "$FX_LIVE_INI" ] || fail "a start wrote the live ini during a reset"
+    [ ! -e "$FX_CACHE/fake.argv" ] || fail "java started during a reset"
+    exec 8>&-
+    wait_ready
+    stop_server
+
+    : > "$FX_CACHE/fake.slow"
+    start_server
+    for _ in $(seq 50); do
+        [ "$(lock_status "$FX_CACHE/pzs-state/server.lock")" != 75 ] || break
+        sleep 0.1
+    done
+    run_pzs stop
+    assert_status 0
+    assert_line "$T_ROOT/stdout" 'stop: stopped'
+    rm -- "$FX_CACHE/fake.slow" "$FX_CACHE/fake.commands"
+
+    start_server
+    wait_ready
+    SERVICE_RESULT=exit-code EXIT_CODE=exited EXIT_STATUS=75 run_pzs stop
+    assert_status 0
+    assert_line "$T_ROOT/stdout" 'stop: the main process of the unit has ended'
+    assert_no_line "$FX_CACHE/fake.commands" 'quit'
+    SERVICE_RESULT=success run_pzs stop
+    assert_status 0
+    assert_line "$T_ROOT/stdout" 'stop: stopped'
+}
+
+quits() {
+    grep -cx quit "$FX_CACHE/fake.commands" || [ "$?" -eq 1 ]
+}
+
+case_12() {
+    use_fixture c12
+    write_state 1 "$(utc_at '-1 hour')"
+    start_loop
+    wait_ready
+    sed -i 's/^MaxPlayers=16$/MaxPlayers=8/' "$FX/config/server.ini"
+    mkdir -p "$FX_MOD"
+    : > "$FX_MOD/x.lua"
+    run_pzs tick
+    assert_status 1
+    assert_text "$T_ROOT/stderr" 'tick: FAIL no restart, the next start would be refused: unknown files in'
+    assert_eq 0 "$(quits)" "no restart into a refused start"
+    rm -r -- "$FX_MOD"
+
+    sed -i 's/^MaxPlayers=8$/MaxPlayers=300/' "$FX/config/server.ini"
+    run_pzs tick
+    assert_status 1
+    assert_line "$T_ROOT/stdout" 'check: DIFF MaxPlayers: 32 -> 300'
+    assert_eq 1 "$(quits)" "one restart for a value"
+    run_pzs tick
+    assert_status 1
+    assert_line "$T_ROOT/stdout" 'tick: the game refused these values at the last restart; no restart'
+    assert_eq 1 "$(quits)" "no second restart for a refused value"
+    sed -i 's/^MaxPlayers=300$/MaxPlayers=20/' "$FX/config/server.ini"
+    run_pzs tick
+    assert_status 0
+    assert_line "$T_ROOT/stdout" 'tick: restarted'
+    [ ! -e "$FX_CACHE/pzs-state/tick.rejected" ] || fail "the refused values were not forgotten"
+    stop_loop
+}
+
+case_13() {
+    use_fixture c13
+    host_set start_timeout 2
+    mkdir -p "$FX_MOD"
+    : > "$FX_MOD/.pzs-abc"
+    : > "$FX_CACHE/fake.mute"
+    start_server
+    run_pzs ready
+    assert_status 4
+    assert_text "$T_ROOT/stderr" 'ready: FAIL rcon: '
+    rm -- "$FX_CACHE/fake.mute"
+    run_pzs ready
+    assert_status 0
+    assert_line "$T_ROOT/stdout" 'ready: the server answers'
+    [ ! -e "$FX_MOD" ] || fail "a partial mod file stayed"
+    : > "$FX_CACHE/fake.escape"
+    run_pzs rcon players
+    assert_status 0
+    assert_line "$T_ROOT/stdout" '-x\x1b[2K'$'\xc5\x82'
+    printf 'DiscordToken=\nWebhookAddress=old\n' >> "$FX_LIVE_INI"
+    write_host_conf 'DiscordToken = SecretToken0001' 'WebhookAddress = SecretHook0001'
+    run_pzs check --live
+    assert_status 1
+    assert_line "$T_ROOT/stdout" 'check: DIFF DiscordToken: differs'
+    assert_line "$T_ROOT/stdout" 'check: DIFF WebhookAddress: differs'
+    assert_no_text "$T_ROOT/stdout" 'Secret'
+    stop_server
+}
+
+for number in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
     T_CASE=$number
     "case_$number"
 done
-pass 9
+pass 13

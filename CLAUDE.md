@@ -14,7 +14,7 @@ optional Lua mod. It opens no network port of its own. Another variant of this p
 | `config/server.ini` | the server ini keys that this repo sets |
 | `config/sandbox.conf` | sandbox rows `week key value`; a row of a later week changes the value in that week |
 | `config/host.conf.example` | example of the host file, which is never tracked |
-| `scripts/pzs` | python3, standard library only: render, check, week, tick, rcon, run, stop, season-init, paths |
+| `scripts/pzs` | python3, standard library only: render, check, week, tick, rcon, ready, run, stop, season-init, paths |
 | `scripts/season-reset.sh` | the season reset |
 | `scripts/gate.sh` | the one gate |
 | `systemd/` | the server unit, the daily tick service and its timer |
@@ -56,6 +56,7 @@ Run the gate before each commit. Judge it by its exit code. `PZ_GAME_DIR` is the
 - `ResetID`, `ServerPlayerID` and `Seed` come from the live ini. The game makes them.
 - `getFileReader` and `getFileWriter` throw for Lua files inside the game folder. The mod keeps its state in ModData.
 - Accounts, bans and roles are in `<cachedir>/db/<name>.db`. A reset keeps that file.
+- The dedicated server names its class path and its JVM words in `ProjectZomboid64.json`. `pzs run` follows that file.
 - `-adminpassword` shows the password in the process list and in the output. Never use it.
 
 ## House rules
