@@ -387,6 +387,7 @@ quits() {
 }
 
 case_12() {
+    local _ starts tick status
     use_fixture c12
     write_state 1 "$(utc_at '-1 hour')"
     start_loop
@@ -399,6 +400,20 @@ case_12() {
     assert_text "$T_ROOT/stderr" 'tick: FAIL no restart, the next start would be refused: unknown files in'
     assert_eq 0 "$(quits)" "no restart into a refused start"
     rm -r -- "$FX_MOD"
+    printf '{' > "$FX_INSTALL/ProjectZomboid64.json"
+    run_pzs tick
+    assert_status 1
+    assert_text "$T_ROOT/stderr" 'the next start would be refused: not a launcher file'
+    rm -- "$FX_INSTALL/ProjectZomboid64.json"
+    mkdir -p "${FX_MOD%/*}"
+    chmod 0500 "${FX_MOD%/*}"
+    sed -i 's/^mod=off$/mod=on/' "$FX/config/open.conf"
+    run_pzs tick
+    chmod 0700 "${FX_MOD%/*}"
+    assert_status 1
+    assert_text "$T_ROOT/stderr" "tick: FAIL no restart, cannot write in ${FX_MOD%/*}"
+    sed -i 's/^mod=on$/mod=off/' "$FX/config/open.conf"
+    assert_eq 0 "$(quits)" "no restart into a refused start"
 
     sed -i 's/^MaxPlayers=8$/MaxPlayers=300/' "$FX/config/server.ini"
     run_pzs tick
@@ -414,6 +429,27 @@ case_12() {
     assert_status 0
     assert_line "$T_ROOT/stdout" 'tick: restarted'
     [ ! -e "$FX_CACHE/pzs-state/tick.rejected" ] || fail "the refused values were not forgotten"
+
+    : > "$FX_CACHE/fake.slow"
+    write_state 1 "$(utc_at '-29 days')"
+    starts=$(grep -c '^run: exec java' "$FX/server.out")
+    "$T_REPO/scripts/pzs" tick > "$FX/tick.out" 2> "$FX/tick.err" &
+    tick=$!
+    T_PIDS+=("$tick")
+    for _ in $(seq 100); do
+        [ "$(grep -c '^run: exec java' "$FX/server.out")" -eq "$starts" ] || break
+        sleep 0.1
+    done
+    write_state 1 "$(utc_at '-36 days')"
+    status=0
+    wait "$tick" || status=$?
+    assert_eq 1 "$status" "tick over a week border: $(cat "$FX/tick.out" "$FX/tick.err")"
+    assert_line "$FX/tick.out" 'check: DIFF ZombieLore.SprinterPercentage: 0 -> 2'
+    [ ! -e "$FX_CACHE/pzs-state/tick.rejected" ] || fail "values of a new week count as refused"
+    rm -- "$FX_CACHE/fake.slow"
+    run_pzs tick
+    assert_status 0
+    assert_line "$T_ROOT/stdout" 'tick: restarted'
     stop_loop
 }
 
@@ -437,13 +473,18 @@ case_13() {
     assert_status 0
     assert_line "$T_ROOT/stdout" '-x\x1b[2K'$'\xc5\x82'
     printf 'DiscordToken=\nWebhookAddress=old\n' >> "$FX_LIVE_INI"
-    write_host_conf 'DiscordToken = SecretToken0001' 'WebhookAddress = SecretHook0001'
+    write_host_conf 'DiscordToken = SecretToken0001' 'WebhookAddress = SecretHook0001' 'Discordtoken = SecretTypo0001'
     run_pzs check --live
     assert_status 1
     assert_line "$T_ROOT/stdout" 'check: DIFF DiscordToken: differs'
     assert_line "$T_ROOT/stdout" 'check: DIFF WebhookAddress: differs'
+    assert_line "$T_ROOT/stdout" 'check: DIFF Discordtoken: differs'
     assert_no_text "$T_ROOT/stdout" 'Secret'
     stop_server
+    host_set start_timeout 30
+    run_pzs ready
+    assert_status 4
+    assert_line "$T_ROOT/stderr" 'ready: FAIL the server does not run'
 }
 
 for number in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
