@@ -195,7 +195,8 @@ Do these steps one time, in this order.
 
     The `-cp` value holds the entries of `classpath`. The words of `vmArgs` are there, except the memory and `-Dzomboid.steam`.
     The last line is the library path. It holds each folder that `LD_LIBRARY_PATH` names in `start-server.sh` and that exists.
-    If a folder is missing in that line, stop here. The function `java_layout` in `scripts/pzs` then needs a change.
+    One folder can be missing: `natives`. The tools leave it out, because an old `natives` folder can hold old libraries.
+    If a different folder is missing in that line, stop here. The function `java_layout` in `scripts/pzs` then needs a change.
 
 17. **root**: Open the two game ports. Do not open the RCON port (27015). If you use a different firewall, set the same rules there.
 
@@ -355,6 +356,7 @@ If they differ, it warns the players, waits 5 minutes and restarts the server on
 
    You see one `tick: change` line for each value that you changed in `server.ini` or `sandbox.conf`, and for `mod`.
    There is no line for `auto_reset` and `season_weeks`. They apply at once, so stop here for these two.
+   There is no line for a row of a later week. `scripts/pzs week --at <N>` shows it, and it applies in that week. Stop here too.
    There is no line for `parts` in the mod. It applies at the next start.
    For `server_name`, use the procedure "Change the server name" below in place of these steps.
 
@@ -418,13 +420,14 @@ A player name has 2 to 32 characters. The game refuses the characters `; @ $ , /
 
 **Change the server name.** The old world, settings and accounts stay on the disk.
 
-1. **root**: Stop the timer and the server.
+1. On your computer, change the line `server_name=` in `config/open.conf`. Commit the change and push it.
+2. **root**: Stop the timer and the server.
 
    ```bash
    systemctl stop zomboid-open-tick.timer zomboid-open-tick.service zomboid-open.service
    ```
 
-2. **pzuser**: Move the season state away. Without this step, the new world starts in the week of the old season.
+3. **pzuser**: Move the season state away. Without this step, the new world starts in the week of the old season.
 
    ```bash
    mv /home/pzuser/Zomboid/pzs-state/season.state /home/pzuser/season.state.old-name
@@ -433,8 +436,8 @@ A player name has 2 to 32 characters. The game refuses the characters `; @ $ , /
 
    `git pull` brings the new `server_name`.
 
-3. Do steps 1 to 6 of the section "First start and admin password". The new name has no account database.
-4. **root**: Start the server and the timer.
+4. Do steps 1 to 6 of the section "First start and admin password". The new name has no account database.
+5. **root**: Start the server and the timer.
 
    ```bash
    systemctl start zomboid-open.service zomboid-open-tick.timer
@@ -668,7 +671,7 @@ A changed client can make such an account. The hole is in the game, and this rep
 1. **pzuser**: List the accounts with an unusual `authType`.
 
    ```bash
-   sqlite3 -readonly /home/pzuser/Zomboid/db/zomboid-open.db "SELECT username, authType FROM whitelist WHERE authType IS NOT 1;"
+   sqlite3 -readonly /home/pzuser/Zomboid/db/zomboid-open.db "SELECT authType, username FROM whitelist WHERE authType IS NOT 1;" | cat -v
    ```
 
    No output means that no such account exists.
