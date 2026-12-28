@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""Usage: pzs render --out DIR [--week N] | check --rendered DIR | week [--at N]
+       | season-init [--season N] [--start UTC] | paths
+"""
+import argparse
+import calendar
+import configparser
+import hashlib
+import os
+import re
+import stat
+import sys
+import tempfile
+import time
+
+WEEK_SECONDS = 604800
+UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+UTC_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,32}")
+SEASON_PATTERN = re.compile(r"[1-9][0-9]{0,3}")
+ROW_PATTERN = re.compile(r"[1-9][0-9]? [A-Za-z]+(\.[A-Za-z]+)? (true|false|-?[0-9]+(\.[0-9]+)?)")
+NUMBER_PATTERN = re.compile(r"-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?")
+TABLE_OPEN = re.compile(r"\s*([A-Za-z0-9_]+) = \{\s*")
+VALUE_LINE = re.compile(r"(\s*)([A-Za-z0-9_]+) = (.*?)(,?)")
+OPEN_KEYS = ("server_name", "mod", "auto_reset", "season_weeks")
+TEMPLATE_FORBIDDEN = ("DoLuaChecksum", "RCONPassword", "RCONPort", "ResetID", "ServerPlayerID", "Seed",
+                      "AutoCreateUserInWhiteList")
+HOST_FORBIDDEN = ("Open", "Password", "DoLuaChecksum")
+CARRIED = ("ResetID", "ServerPlayerID", "Seed")
+HOST_REQUIRED = ("install", "cachedir", "archive_dir")
+HOST_DEFAULTS = {"state_dir": None, "xmx": "8g", "steam": "1", "bind_ip": "", "stop_timeout": "300",
+                 "start_timeout": "600", "warn_seconds": "300", "java_opts": ""}
+PRESET_PATH = ("media", "lua", "shared", "Sandbox", "Apocalypse.lua")
+INVARIANT = "ini must hold Open=true and an empty Password="
+
+
+class Fail(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def read_bytes(path, label):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        raise Fail(3, "%s missing: %s" % (label, path))
+    except OSError as err:
+        raise Fail(3, "%s unreadable: %s: %s" % (label, path, err.strerror))
+
+
+def read_text(path, label):
+    try:
+        return read_bytes(path, label).decode("utf-8")
+    except UnicodeError:
+        raise Fail(3, "%s is not text: %s" % (label, path))
+
+
+def write_atomic(path, text):
+    handle, partial = tempfile.mkstemp(prefix=".pzs-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(handle, "wb") as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(text.encode("utf-8"))
+        os.replace(partial, path)
+    finally:
+        if os.path.lexists(partial):
+            os.unlink(partial)
+
+
+def conf_dir():
+    repo = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    return os.environ.get("PZ_CONF_DIR", os.path.join(repo, "config"))
+
+
+def host_path():
+    return os.environ.get("PZ_HOST_CONF", "/etc/zomboid-open/host.conf")
+
+
+def parse_ini(text):
+    pairs = []
+    bad = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        if separator:
+            pairs.append((key.strip(), value.strip()))
+        else:
+            bad.append(line)
+    return pairs, bad
+
+
+def strict_pairs(path, label):
+    pairs, bad = parse_ini(read_text(path, label))
+    if bad:
+        raise Fail(1, "%s: bad line: %s" % (label, bad[0]))
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise Fail(1, "%s: duplicate key: %s" % (label, key))
+        values[key] = value
+    return values
+
+
+def load_open(folder):
+    values = strict_pairs(os.path.join(folder, "open.conf"), "open.conf")
+    for key in values:
+        if key not in OPEN_KEYS:
+            raise Fail(1, "key not allowed in open.conf: %s" % key)
+    for key in OPEN_KEYS:
+        if key not in values:
+            raise Fail(1, "open.conf: missing key: %s" % key)
+    valid = {
+        "server_name": NAME_PATTERN.fullmatch(values["server_name"]),
+        "mod": values["mod"] in ("off", "on"),
+        "auto_reset": values["auto_reset"] in ("off", "on"),
+        "season_weeks": re.fullmatch(r"[1-9]|[1-4][0-9]|5[0-2]", values["season_weeks"]),
+    }
+    for key in OPEN_KEYS:
+        if not valid[key]:
+            raise Fail(1, "open.conf: bad value for %s: '%s'" % (key, values[key]))
+    values["season_weeks"] = int(values["season_weeks"])
+    return values
+
+
+def load_template(folder):
+    values = strict_pairs(os.path.join(folder, "server.ini"), "server.ini")
+    for key in values:
+        if key in TEMPLATE_FORBIDDEN:
+            raise Fail(1, "key not allowed in server.ini: %s" % key)
+    return values
+
+
+def load_rows(folder, season_weeks):
+    rows = []
+    seen = set()
+    for line in read_text(os.path.join(folder, "sandbox.conf"), "sandbox.conf").splitlines():
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        if not ROW_PATTERN.fullmatch(line):
+            raise Fail(1, "bad sandbox row: %s" % line)
+        week, key, value = line.split(" ")
+        if int(week) > season_weeks or (int(week), key) in seen:
+            raise Fail(1, "bad sandbox row: %s" % line)
+        seen.add((int(week), key))
+        rows.append((int(week), key, value))
+    for week, key, value in rows:
+        if week > 1 and (1, key) not in seen:
+            raise Fail(1, "bad sandbox row: %d %s %s" % (week, key, value))
+    return rows
+
+
+def load_host(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+            text = handle.read()
+    except (OSError, UnicodeError):
+        raise Fail(3, "host.conf: cannot read %s" % path)
+    if mode != 0o600:
+        raise Fail(3, "host.conf: mode must be 0600: %s" % path)
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        raise Fail(3, "host.conf: not a valid ini file: %s" % path)
+    if parser.defaults() or sorted(parser.sections()) != ["host", "ini"]:
+        raise Fail(3, "host.conf: the sections must be [host] and [ini]")
+    host = dict(parser["host"])
+    ini = dict(parser["ini"])
+    for key, value in list(host.items()) + list(ini.items()):
+        if "\n" in value:
+            raise Fail(3, "host.conf: value holds a newline: %s" % key)
+    for key in host:
+        if key not in HOST_REQUIRED and key not in HOST_DEFAULTS:
+            raise Fail(3, "host.conf: unknown key in [host]: %s" % key)
+    for key in HOST_REQUIRED:
+        if not host.get(key):
+            raise Fail(3, "host.conf: missing key: %s" % key)
+    for key, value in HOST_DEFAULTS.items():
+        host.setdefault(key, os.path.join(host["cachedir"], "pzs-state") if value is None else value)
+    for key in HOST_REQUIRED + ("state_dir",):
+        if not os.path.isabs(host[key]):
+            raise Fail(3, "host.conf: %s must be an absolute path" % key)
+    if not host["xmx"]:
+        raise Fail(3, "host.conf: xmx is empty")
+    if host["steam"] not in ("0", "1"):
+        raise Fail(3, "host.conf: steam must be 0 or 1")
+    for key in ("stop_timeout", "start_timeout", "warn_seconds"):
+        if not re.fullmatch(r"[0-9]{1,9}", host[key]):
+            raise Fail(3, "host.conf: %s must be a number of seconds" % key)
+        host[key] = int(host[key])
+    for key in ini:
+        if key in HOST_FORBIDDEN:
+            raise Fail(1, "key not allowed in host.conf: %s" % key)
+    port = ini.get("RCONPort", "")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise Fail(3, "host.conf: RCONPort must be 1 to 65535")
+    if not re.fullmatch(r"[A-Za-z0-9]{16,64}", ini.get("RCONPassword", "")):
+        raise Fail(3, "host.conf: RCONPassword must be 16 to 64 letters or digits")
+    return host, ini
+
+
+def layout(host, name):
+    cache = host["cachedir"]
+    saves = os.path.join(cache, "Saves", "Multiplayer")
+    state = os.path.join(host["state_dir"], "season.state")
+    return {
+        "SAVES": saves,
+        "WORLD": os.path.join(saves, name),
+        "STATE": state,
+        "STATE_NEXT": state + ".next",
+        "RESET_LOCK": os.path.join(host["state_dir"], "reset.lock"),
+        "SERVER_LOCK": os.path.join(host["state_dir"], "server.lock"),
+        "CONSOLE_LOG": os.path.join(cache, "server-console.txt"),
+        "SERVER_DIR": os.path.join(cache, "Server"),
+        "LIVE_INI": os.path.join(cache, "Server", name + ".ini"),
+        "LIVE_SANDBOX": os.path.join(cache, "Server", name + "_SandboxVars.lua"),
+    }
+
+
+def utc_epoch(text):
+    if not UTC_PATTERN.fullmatch(text):
+        raise ValueError(text)
+    return calendar.timegm(time.strptime(text, UTC_FORMAT))
+
+
+def load_state(path):
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(200)
+    except FileNotFoundError:
+        raise Fail(3, "state: missing: %s" % path)
+    except OSError:
+        raise Fail(3, "state: unreadable: %s" % path)
+    match = re.fullmatch(rb"season=([1-9][0-9]{0,3})\nstart=([0-9TZ:-]{20})\n?", data)
+    if match:
+        start = match.group(2).decode("ascii")
+        try:
+            return int(match.group(1)), start, utc_epoch(start)
+        except ValueError:
+            pass
+    raise Fail(3, "state: corrupt: %s" % path)
+
+
+def current_week(start_epoch, now, season_weeks):
+    week = int((now - start_epoch) // WEEK_SECONDS) + 1
+    return min(max(week, 1), season_weeks)
+
+
+def season_over(start_epoch, now, season_weeks):
+    return now >= start_epoch + season_weeks * WEEK_SECONDS
+
+
+def render_ini(template, mod, host_ini, live, new_world):
+    merged = dict(template)
+    merged["DoLuaChecksum"] = "false" if mod == "on" else "true"
+    merged.update(host_ini)
+    for key in CARRIED:
+        if key in live and not (key == "Seed" and new_world):
+            merged[key] = live[key]
+    if merged.get("Open") != "true" or merged.get("Password") != "":
+        raise Fail(1, INVARIANT)
+    return "".join("%s=%s\n" % pair for pair in merged.items())
+
+
+def sandbox_values(lines):
+    stack = []
+    for index, line in enumerate(lines):
+        table = TABLE_OPEN.fullmatch(line)
+        if table:
+            if stack or table.group(1) != "SandboxVars":
+                stack.append(table.group(1))
+        elif line.strip() in ("}", "},"):
+            if stack:
+                stack.pop()
+        else:
+            value = VALUE_LINE.fullmatch(line)
+            if value:
+                yield index, ".".join(stack + [value.group(2)]), value
+
+
+def render_sandbox(preset, rows, week, path):
+    unsupported = Fail(3, "preset head not supported: %s" % path)
+    try:
+        lines = preset.decode("utf-8").replace("\r\n", "\n").split("\n")
+    except UnicodeError:
+        raise unsupported
+    if lines[:2] != ["return {", "    Version = 6,"]:
+        raise unsupported
+    lines[:2] = ["SandboxVars = {", "    VERSION = 6,"]
+    wanted = {}
+    for row_week, key, value in rows:
+        if row_week <= week:
+            wanted[key] = value
+    found = set()
+    for index, key, match in list(sandbox_values(lines)):
+        if key in wanted:
+            lines[index] = "%s%s = %s%s" % (match.group(1), match.group(2), wanted[key], match.group(4))
+            found.add(key)
+    for key in wanted:
+        if key not in found:
+            raise Fail(1, "unknown sandbox key: %s" % key)
+    return "\n".join(lines)
+
+
+def parse_live_ini(text):
+    return dict(parse_ini(text)[0])
+
+
+def parse_live_sandbox(text):
+    lines = [re.sub(r'\s*--[^"]*$', "", line).rstrip() for line in text.split("\n")]
+    return {key: match.group(3).strip() for _, key, match in sandbox_values(lines)}
+
+
+def same_value(left, right):
+    left = left.strip()
+    right = right.strip()
+    if NUMBER_PATTERN.fullmatch(left) and NUMBER_PATTERN.fullmatch(right):
+        return float(left) == float(right)
+    if left.lower() in ("true", "false"):
+        return left.lower() == right.lower()
+    return left == right
+
+
+def compare(target, live):
+    return [(key, live.get(key), value) for key, value in target.items()
+            if key not in live or not same_value(value, live[key])]
+
+
+def ini_for(folder, host, host_ini, open_conf):
+    paths = layout(host, open_conf["server_name"])
+    live = {}
+    if os.path.lexists(paths["LIVE_INI"]):
+        live = parse_live_ini(read_bytes(paths["LIVE_INI"], "live ini").decode("utf-8", "replace"))
+    new_world = not os.path.exists(os.path.join(paths["WORLD"], "map_t.bin"))
+    return render_ini(load_template(folder), open_conf["mod"], host_ini, live, new_world)
+
+
+def sandbox_for(folder, host, open_conf, week):
+    path = os.path.join(host["install"], *PRESET_PATH)
+    rows = load_rows(folder, open_conf["season_weeks"])
+    preset = read_bytes(path, "preset")
+    return render_sandbox(preset, rows, week, path), hashlib.sha256(preset).hexdigest()
+
+
+def check_week(option, week, open_conf):
+    if week is not None and not 1 <= week <= open_conf["season_weeks"]:
+        raise Fail(2, "%s must be 1 to %d" % (option, open_conf["season_weeks"]))
+
+
+def cmd_render(args):
+    folder = conf_dir()
+    host, host_ini = load_host(host_path())
+    open_conf = load_open(folder)
+    name = open_conf["server_name"]
+    live_dir = layout(host, name)["SERVER_DIR"]
+    same_folder = os.path.exists(args.out) and os.path.exists(live_dir) and os.path.samefile(args.out, live_dir)
+    if same_folder or os.path.realpath(args.out) == os.path.realpath(live_dir):
+        raise Fail(1, "render: refused: --out is the live config folder: %s" % args.out)
+    check_week("--week", args.week, open_conf)
+    week = args.week
+    if week is None:
+        start = load_state(layout(host, name)["STATE"])[2]
+        week = current_week(start, time.time(), open_conf["season_weeks"])
+    ini = ini_for(folder, host, host_ini, open_conf)
+    sandbox, digest = sandbox_for(folder, host, open_conf, week)
+    os.makedirs(args.out, exist_ok=True)
+    write_atomic(os.path.join(os.path.abspath(args.out), name + ".ini"), ini)
+    write_atomic(os.path.join(os.path.abspath(args.out), name + "_SandboxVars.lua"), sandbox)
+    print("render: week=%d preset_sha256=%s out=%s" % (week, digest, args.out))
+    return 0
+
+
+def check_rendered(folder, open_conf):
+    name = open_conf["server_name"]
+    texts = []
+    for filename in (name + ".ini", name + "_SandboxVars.lua"):
+        try:
+            data = read_bytes(os.path.join(folder, filename), "rendered file")
+        except Fail as err:
+            return err.message
+        if b"\r" in data:
+            return "CR line ending: %s" % filename
+        if any(byte > 127 for byte in data):
+            return "not ASCII: %s" % filename
+        texts.append(data.decode("ascii"))
+    keys = [key for key, _ in parse_ini(texts[0])[0]]
+    for key in keys:
+        if keys.count(key) > 1:
+            return "duplicate ini key: %s" % key
+    checks = (
+        ({"Open": "true", "Password": "", "DoLuaChecksum": "false" if open_conf["mod"] == "on" else "true"},
+         parse_live_ini(texts[0])),
+        ({"VERSION": "6", "DayLength": "9"}, parse_live_sandbox(texts[1])),
+    )
+    for target, found in checks:
+        for key, value, wanted in compare(target, found):
+            return "%s must be '%s', %s" % (key, wanted, "it is absent" if value is None else "it differs")
+    return None
+
+
+def cmd_check(args):
+    reason = check_rendered(args.rendered, load_open(conf_dir()))
+    print("check: OK" if reason is None else "check: FAIL %s" % reason)
+    return 0 if reason is None else 1
+
+
+def cmd_week(args):
+    folder = conf_dir()
+    host = load_host(host_path())[0]
+    open_conf = load_open(folder)
+    check_week("--at", args.at, open_conf)
+    weeks = open_conf["season_weeks"]
+    rows = load_rows(folder, weeks)
+    season, start, epoch = load_state(layout(host, open_conf["server_name"])["STATE"])
+    now = time.time()
+    week = current_week(epoch, now, weeks)
+    print("week: season=%d week=%d of %d start=%s started=%d over=%d"
+          % (season, week, weeks, start, now >= epoch, season_over(epoch, now, weeks)))
+    shown = week if args.at is None else args.at
+    for row_week, key, value in rows:
+        if row_week == shown:
+            print("week %d: %s = %s" % (shown, key, value))
+    return 0
+
+
+def cmd_season_init(args):
+    host = load_host(host_path())[0]
+    state = layout(host, load_open(conf_dir())["server_name"])["STATE"]
+    if os.path.lexists(state):
+        raise Fail(1, "season-init: refused: the state file exists: %s" % state)
+    start = args.start or time.strftime(UTC_FORMAT, time.gmtime())
+    os.makedirs(os.path.dirname(state), mode=0o700, exist_ok=True)
+    write_atomic(state, "season=%d\nstart=%s\n" % (args.season, start))
+    print("season-init: wrote season=%d start=%s" % (args.season, start))
+    return 0
+
+
+def cmd_paths(args):
+    try:
+        host = load_host(host_path())[0]
+        open_conf = load_open(conf_dir())
+        name = open_conf["server_name"]
+        paths = layout(host, name)
+        season, _, epoch = load_state(paths["STATE"])
+    except Fail as err:
+        raise Fail(3, err.message)
+    values = dict(paths, NAME=name, ARCHIVE_DIR=host["archive_dir"], WARN_SECONDS=host["warn_seconds"],
+                  AUTO_RESET=open_conf["auto_reset"], SEASON=season,
+                  SEASON_OVER=int(season_over(epoch, time.time(), open_conf["season_weeks"])))
+    for key in ("NAME", "SAVES", "WORLD", "ARCHIVE_DIR", "STATE", "STATE_NEXT", "RESET_LOCK", "SERVER_LOCK",
+                "CONSOLE_LOG", "WARN_SECONDS", "AUTO_RESET", "SEASON", "SEASON_OVER"):
+        print("%s=%s" % (key, values[key]))
+    return 0
+
+
+def season_number(text):
+    if not SEASON_PATTERN.fullmatch(text):
+        raise argparse.ArgumentTypeError("must be 1 to 9999")
+    return int(text)
+
+
+def start_time(text):
+    try:
+        utc_epoch(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be YYYY-MM-DDTHH:MM:SSZ")
+    return text
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="pzs", allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    render = commands.add_parser("render", allow_abbrev=False)
+    render.add_argument("--out", required=True)
+    render.add_argument("--week", type=int)
+    render.set_defaults(run=cmd_render)
+    check = commands.add_parser("check", allow_abbrev=False)
+    target = check.add_mutually_exclusive_group(required=True)
+    target.add_argument("--rendered", metavar="DIR")
+    check.set_defaults(run=cmd_check)
+    week = commands.add_parser("week", allow_abbrev=False)
+    week.add_argument("--at", type=int)
+    week.set_defaults(run=cmd_week)
+    init = commands.add_parser("season-init", allow_abbrev=False)
+    init.add_argument("--season", type=season_number, default=1)
+    init.add_argument("--start", type=start_time)
+    init.set_defaults(run=cmd_season_init)
+    paths = commands.add_parser("paths", allow_abbrev=False)
+    paths.set_defaults(run=cmd_paths)
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    try:
+        return args.run(args)
+    except Fail as err:
+        print(err.message, file=sys.stderr)
+        return err.code
+    except OSError as err:
+        print("pzs: %s: %s" % (err.filename, err.strerror), file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
