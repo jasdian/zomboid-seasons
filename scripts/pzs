@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Usage: pzs render --out DIR [--week N] | check --rendered DIR | check --live | week [--at N]
        | season-init [--season N] [--start UTC] | paths
-       | rcon WORD... | stop | run [--print] [--first-start] | tick [--dry-run]
+       | rcon WORD... | ready | stop | run [--print] [--first-start] | tick [--dry-run]
 """
 import argparse
 import calendar
 import configparser
 import fcntl
 import hashlib
+import json
 import os
 import re
 import socket
@@ -38,7 +39,14 @@ PRESET_PATH = ("media", "lua", "shared", "Sandbox", "Apocalypse.lua")
 INVARIANT = "ini must hold Open=true and an empty Password="
 MOD_PATH = ("media", "lua", "server", "ZomboidSeasons")
 MOD_FILES = ("Main.lua", "Config.lua", "KillTracker.lua")
-SECRET_KEYS = ("RCONPassword", "Password")
+SECRET_KEYS = ("RCONPassword", "Password", "DiscordToken", "WebhookAddress")
+GAME_CLASS = "zombie/network/GameServer"
+LAUNCHER = "ProjectZomboid64.json"
+OWN_JVM_WORDS = ("-Xms", "-Xmx", "-Dzomboid.steam=", "-Drconlo", "-XX:+ExitOnOutOfMemoryError")
+CLIENT_JVM = ["-Djava.awt.headless=true", "--enable-native-access=ALL-UNNAMED",
+              "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED", "-XX:+UseZGC", "-Dzomboid.znetlog=1",
+              "-Djava.library.path=./:./natives/", "-XX:-OmitStackTraceInFastThrow",
+              "-Djava.security.egd=file:/dev/urandom"]
 JAVA_ENV = ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")
 RCON_AUTH = 3
 RCON_COMMAND = 2
@@ -48,6 +56,7 @@ RCON_TIMEOUT = 10
 RCON_QUIET = 2
 RCON_LIMIT = 1 << 20
 READY_INTERVAL = 5
+PROBE_BYTES = 1 << 20
 
 
 class Fail(Exception):
@@ -55,6 +64,10 @@ class Fail(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+class NotReady(Fail):
+    pass
 
 
 def read_bytes(path, label):
@@ -240,6 +253,7 @@ def layout(host, name):
         "SERVER_DIR": os.path.join(cache, "Server"),
         "LIVE_INI": os.path.join(cache, "Server", name + ".ini"),
         "LIVE_SANDBOX": os.path.join(cache, "Server", name + "_SandboxVars.lua"),
+        "REJECTED": os.path.join(host["state_dir"], "tick.rejected"),
         "ACCOUNT_DB": os.path.join(cache, "db", name + ".db"),
     }
 
@@ -409,18 +423,20 @@ def rcon_send(host_ini, command):
             if answer != 1:
                 raise Fail(4, "rcon: auth refused")
             link.sendall(rcon_packet(2, RCON_COMMAND, command))
-            link.settimeout(RCON_QUIET)
             try:
                 while True:
                     chunk = link.recv(4096)
                     if not chunk:
                         break
+                    link.settimeout(RCON_QUIET)
                     buffer += chunk
                     for _, kind, body in rcon_split(buffer):
                         if kind == RCON_REPLY:
                             reply += body
             except (socket.timeout, ConnectionError):
                 pass
+    except ConnectionRefusedError as err:
+        raise NotReady(4, "rcon: %s" % err.strerror)
     except OSError as err:
         raise Fail(4, "rcon: %s" % (err.strerror or err))
     return reply.decode("utf-8", "replace")
@@ -459,11 +475,15 @@ def wait(seconds):
 def stop_server(host, host_ini, paths):
     if not server_running(paths["SERVER_LOCK"]):
         return False
-    try:
-        rcon_send(host_ini, "quit")
-    except Fail as err:
-        raise Fail(4, "stop: FAIL %s" % err.message)
     deadline = time.monotonic() + host["stop_timeout"]
+    while server_running(paths["SERVER_LOCK"]):
+        try:
+            rcon_send(host_ini, "quit")
+            break
+        except Fail as err:
+            if not isinstance(err, NotReady) or time.monotonic() >= deadline:
+                raise Fail(4, "stop: FAIL %s" % err.message)
+        time.sleep(1)
     while server_running(paths["SERVER_LOCK"]):
         if time.monotonic() >= deadline:
             raise Fail(4, "stop: FAIL server.lock still held")
@@ -471,18 +491,41 @@ def stop_server(host, host_ini, paths):
     return True
 
 
-def java_argv(host, name):
-    argv = [os.path.join(host["install"], "jre64", "bin", "java"), "-cp", "./:./projectzomboid.jar",
-            "-Djava.awt.headless=true", "--enable-native-access=ALL-UNNAMED",
-            "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED", "-Xms" + host["xmx"], "-Xmx" + host["xmx"],
-            "-XX:+UseZGC", "-XX:+ExitOnOutOfMemoryError", "-Dzomboid.steam=" + host["steam"], "-Dzomboid.znetlog=1",
-            "-Drconlo", "-Djava.library.path=./:./natives/", "-XX:-OmitStackTraceInFastThrow",
-            "-Djava.security.egd=file:/dev/urandom"]
+def java_layout(install):
+    path = os.path.join(install, LAUNCHER)
+    if os.path.lexists(path):
+        try:
+            launcher = json.loads(read_text(path, LAUNCHER))
+            dedicated = launcher.get("mainClass") == GAME_CLASS
+            classpath = launcher["classpath"] if dedicated else []
+            words = launcher["vmArgs"] if dedicated else []
+            valid = all(isinstance(word, str) and word for word in classpath + words)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise Fail(3, "not a launcher file: %s" % path)
+        if dedicated:
+            return classpath, [word for word in words if not word.startswith(OWN_JVM_WORDS)], ("linux64", "", "jre64/lib")
+    return ["./", "./projectzomboid.jar"], CLIENT_JVM, ("natives", "jre64/lib")
+
+
+def java_command(host, name):
+    install = host["install"]
+    classpath, words, folders = java_layout(install)
+    jars = [os.path.join(install, entry) for entry in classpath if entry.endswith(".jar")]
+    for jar in jars:
+        if not os.path.isfile(jar):
+            raise Fail(3, "game file missing: %s" % jar)
+    if not jars:
+        raise Fail(3, "no game jar on the class path of %s" % os.path.join(install, LAUNCHER))
+    argv = [os.path.join(install, "jre64", "bin", "java"), "-cp", ":".join(classpath)] + words
+    argv += ["-Xms" + host["xmx"], "-Xmx" + host["xmx"], "-XX:+ExitOnOutOfMemoryError",
+             "-Dzomboid.steam=" + host["steam"], "-Drconlo"]
     argv += host["java_opts"].split()
-    argv += ["zombie/network/GameServer", "-cachedir=" + host["cachedir"], "-servername", name]
+    argv += [GAME_CLASS, "-cachedir=" + host["cachedir"], "-servername", name]
     if host["bind_ip"]:
         argv += ["-ip", host["bind_ip"]]
-    return argv
+    return argv, ":".join(os.path.normpath(os.path.join(install, folder)) for folder in folders)
 
 
 def settle_reset(paths):
@@ -496,11 +539,26 @@ def settle_reset(paths):
         print("run: reset finished (world absent)")
 
 
+def partial_files(folder):
+    paths = [os.path.join(folder, name) for name in os.listdir(folder) if name.startswith(".pzs-")]
+    return [path for path in paths if os.path.isfile(path) and not os.path.islink(path)]
+
+
+def check_mod_folder(target):
+    if os.path.islink(target) or os.path.lexists(target) and not os.path.isdir(target):
+        raise Fail(1, "unknown files in %s; move the folder away" % target)
+    if os.path.isdir(target):
+        known = set(MOD_FILES) | {os.path.basename(path) for path in partial_files(target)}
+        if not set(os.listdir(target)) <= known:
+            raise Fail(1, "unknown files in %s; move the folder away" % target)
+
+
 def sync_mod(install, mod):
     target = os.path.join(install, *MOD_PATH)
-    if os.path.lexists(target) and (os.path.islink(target) or not os.path.isdir(target)
-                                    or not set(os.listdir(target)) <= set(MOD_FILES)):
-        raise Fail(1, "unknown files in %s; move the folder away" % target)
+    check_mod_folder(target)
+    if os.path.isdir(target):
+        for path in partial_files(target):
+            os.unlink(path)
     if mod == "on":
         source = os.path.join(repo_dir(), "mod", "ZomboidSeasons", *MOD_PATH)
         texts = [(name, read_text(os.path.join(source, name), "mod file")) for name in MOD_FILES]
@@ -543,9 +601,9 @@ def launch(args):
     load_template(folder)
     load_rows(folder, open_conf["season_weeks"])
     name = open_conf["server_name"]
-    argv = java_argv(host, name)
+    argv, libraries = java_command(host, name)
     if args.print_only:
-        print("\n".join(argv))
+        print("\n".join(argv + ["LD_LIBRARY_PATH=" + libraries]))
         return 0
     paths = layout(host, name)
     os.makedirs(host["state_dir"], mode=0o700, exist_ok=True)
@@ -569,7 +627,6 @@ def launch(args):
     print("run: exec java week=%s mod=%s" % (week, open_conf["mod"]))
     sys.stdout.flush()
     os.chdir(host["install"])
-    libraries = "%s:%s" % (os.path.join(host["install"], "natives"), os.path.join(host["install"], "jre64", "lib"))
     env = dict(os.environ, LD_LIBRARY_PATH=libraries, LD_PRELOAD="libjsig.so")
     for key in JAVA_ENV:
         env.pop(key, None)
@@ -613,16 +670,36 @@ def report_changes(differences):
             print("tick: change %s" % change_text(key, live, target))
 
 
-def wait_ready(host, host_ini):
+def wait_ready(host, host_ini, label):
     deadline = time.monotonic() + host["start_timeout"]
     while True:
         try:
-            rcon_send(host_ini, "players")
-            return
+            if rcon_send(host_ini, "players"):
+                return
+            reason = "rcon: no answer to players"
         except Fail as err:
-            if time.monotonic() >= deadline:
-                raise Fail(4, "tick: FAIL %s" % err.message)
+            reason = err.message
+        if time.monotonic() >= deadline:
+            raise Fail(4, "%s: FAIL %s" % (label, reason))
         wait(min(READY_INTERVAL, max(0, deadline - time.monotonic())))
+
+
+def check_next_start(host, paths):
+    try:
+        check_mod_folder(os.path.join(host["install"], *MOD_PATH))
+        with tempfile.TemporaryFile(prefix=".pzs-", dir=paths["SERVER_DIR"]) as probe:
+            probe.write(b"\0" * PROBE_BYTES)
+            probe.flush()
+            os.fsync(probe.fileno())
+    except Fail as err:
+        raise Fail(1, "tick: FAIL no restart, the next start would be refused: %s" % err.message)
+    except OSError as err:
+        raise Fail(1, "tick: FAIL no restart, cannot write in %s: %s" % (paths["SERVER_DIR"], err.strerror))
+
+
+def target_digest(differences):
+    lines = sorted("%s=%s" % (key, target) for key, _, target in differences)
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest() + "\n"
 
 
 def cmd_tick(args):
@@ -643,7 +720,7 @@ def cmd_tick(args):
         report_changes(differences)
         print("tick: dry-run, nothing done" if differences else "tick: week=%d no change" % week)
         return 0
-    wait_ready(host, host_ini)
+    wait_ready(host, host_ini, "tick")
     week, ini, sandbox = targets(folder, host, host_ini, open_conf)
     differences = live_differences(paths, ini, sandbox)
     if not differences:
@@ -652,18 +729,25 @@ def cmd_tick(args):
     report_changes(differences)
     if all(live is None for _, live, _ in differences):
         return 1
+    if os.path.exists(paths["REJECTED"]) and read_text(paths["REJECTED"], "tick.rejected") == target_digest(differences):
+        print("tick: the game refused these values at the last restart; no restart")
+        return 1
+    check_next_start(host, paths)
     try:
         rcon_send(host_ini, 'servermsg "Server restarts in %d minutes: settings change"' % (host["warn_seconds"] // 60))
     except Fail as err:
         raise Fail(4, "tick: FAIL %s" % err.message)
     wait(host["warn_seconds"])
     stop_server(host, host_ini, paths)
-    wait_ready(host, host_ini)
+    wait_ready(host, host_ini, "tick")
     week, ini, sandbox = targets(folder, host, host_ini, open_conf)
     differences = live_differences(paths, ini, sandbox)
     if not differences:
+        if os.path.exists(paths["REJECTED"]):
+            os.unlink(paths["REJECTED"])
         print("tick: restarted")
         return 0
+    write_atomic(paths["REJECTED"], target_digest(differences))
     for difference in differences:
         print("check: DIFF %s" % change_text(*difference))
     return 1
@@ -674,11 +758,22 @@ def cmd_rcon(args):
         raise Fail(2, "rcon: no command words")
     reply = rcon_send(load_host(host_path())[1], " ".join(args.words))
     if reply:
-        sys.stdout.write(reply if reply.endswith("\n") else reply + "\n")
+        shown = "".join(char if char == "\n" or char.isprintable() else "\\x%02x" % ord(char) for char in reply)
+        sys.stdout.write(shown if shown.endswith("\n") else shown + "\n")
+    return 0
+
+
+def cmd_ready(args):
+    host, host_ini = load_host(host_path())
+    wait_ready(host, host_ini, "ready")
+    print("ready: the server answers")
     return 0
 
 
 def cmd_stop(args):
+    if os.environ.get("SERVICE_RESULT") and os.environ.get("EXIT_CODE"):
+        print("stop: the main process of the unit has ended")
+        return 0
     host, host_ini = load_host(host_path())
     paths = layout(host, load_open(conf_dir())["server_name"])
     print("stop: stopped" if stop_server(host, host_ini, paths) else "stop: not running")
@@ -863,6 +958,8 @@ def build_parser():
     rcon = commands.add_parser("rcon", allow_abbrev=False)
     rcon.add_argument("words", nargs=argparse.REMAINDER, metavar="WORD")
     rcon.set_defaults(run=cmd_rcon)
+    ready = commands.add_parser("ready", allow_abbrev=False)
+    ready.set_defaults(run=cmd_ready)
     stop = commands.add_parser("stop", allow_abbrev=False)
     stop.set_defaults(run=cmd_stop)
     run = commands.add_parser("run", allow_abbrev=False)

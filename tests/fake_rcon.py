@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Usage: the fake jre64/bin/java of the tests; takes the argv of the game.
 
-Flag files in the cachedir: fake.exit, fake.no_save, fake.refuse_quit, fake.keep_open.
+Flag files in the cachedir: fake.exit, fake.no_save, fake.refuse_quit, fake.keep_open,
+fake.slow (3 s without a listener), fake.mute (no answer to players), fake.escape (a name with a control character),
+fake.cut_log (a fresh console log before the save line).
 """
 import os
 import socket
@@ -25,6 +27,8 @@ def rewrite(cache, name):
         pairs = dict(line.split("=", 1) for line in handle.read().splitlines() if "=" in line and line[0] != "#")
     pairs.setdefault("ResetID", "4242")
     pairs["FakeExtraKey"] = "1"
+    if int(pairs.get("MaxPlayers", "32")) > 254:
+        pairs["MaxPlayers"] = "32"
     with open(ini_path, "w", encoding="utf-8") as out:
         for key, value in pairs.items():
             out.write("# about %s\n%s=%s\n" % (key, key, value))
@@ -76,11 +80,14 @@ def serve(link, cache, password):
     note(cache, "commands", command)
     if command == "quit" and not flag(cache, "refuse_quit"):
         if not flag(cache, "no_save"):
-            with open(os.path.join(cache, "server-console.txt"), "a", encoding="utf-8") as out:
+            mode = "w" if flag(cache, "cut_log") else "a"
+            with open(os.path.join(cache, "server-console.txt"), mode, encoding="utf-8") as out:
                 out.write("Saving finish\n")
         link.close()
         sys.exit(0)
-    if command == "players":
+    if command == "players" and flag(cache, "escape"):
+        link.sendall(packet(number, 0, "Players connected (1): \n-x\x1b[2K\u0142\n"))
+    elif command == "players" and not flag(cache, "mute"):
         send_in_pieces(link, packet(number, 0, "Players connected (0): \n") + packet(number, 0, "-end of list-\n"))
     if flag(cache, "keep_open"):
         link.recv(1)
@@ -97,6 +104,8 @@ def main():
     if flag(cache, "exit"):
         return
     pairs = rewrite(cache, name)
+    if flag(cache, "slow"):
+        time.sleep(3)
     server = socket.socket()
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("127.0.0.1", int(pairs["RCONPort"])))

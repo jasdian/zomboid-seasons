@@ -6,7 +6,8 @@ source tests/lib.sh
 
 REAL_TAR=$(command -v tar)
 REAL_DATE=$(command -v date)
-export REAL_TAR REAL_DATE
+REAL_MV=$(command -v mv)
+export REAL_TAR REAL_DATE REAL_MV
 
 make_stubs() {
     mkdir -p "$FX/stub-tar" "$FX/stub-df" "$FX/stub-date"
@@ -223,6 +224,7 @@ case_5() {
 case_6() {
     use_fixture c6
     snapshot > "$T_ROOT/before"
+    sed -i -e 's/^stop_timeout = .*/stop_timeout = 1/' -e 's/^start_timeout = .*/start_timeout = 1/' "$FX/host.conf"
     exec 8>> "$FX_LOCKS/server.lock"
     flock -n 8
     run_reset --no-warn
@@ -232,6 +234,7 @@ case_6() {
     exec 8>&-
     assert_unchanged
     assert_no_archive
+    write_host_conf
     printf 'Saving finish\n' > "$FX_CACHE/server-console.txt"
     : > "$FX_CACHE/fake.no_save"
     start_server
@@ -320,8 +323,68 @@ case_9() {
     [ ! -e "$stale" ] || fail "the stale partial file is left"
 }
 
-for number in 1 2 3 4 5 6 7 8 9; do
+case_10() {
+    local archive
+    use_fixture c10
+    mkdir "$FX/stub-mv"
+    cat > "$FX/stub-mv/mv" << 'EOF'
+#!/usr/bin/env bash
+if [[ ${!#} == $STUB_MV ]]; then
+    exit 1
+fi
+exec "$REAL_MV" "$@"
+EOF
+    chmod 0755 "$FX/stub-mv/mv"
+    tree_hash "$FX_WORLD" > "$T_ROOT/world"
+    cp "$FX_STATE" "$FX/state.before"
+    mkdir "$FX_STATE.next"
+    run_reset
+    assert_failed commit 1
+    tree_hash "$FX_WORLD" > "$T_ROOT/after"
+    assert_same "$T_ROOT/world" "$T_ROOT/after"
+    rmdir "$FX_STATE.next"
+    rm -r -- "$FX_ARCHIVE"
+    sleep 1
+
+    STUB_MV='*.deleting-*' PATH="$FX/stub-mv:$PATH" run_reset
+    assert_failed commit 1
+    tree_hash "$FX_WORLD" > "$T_ROOT/after"
+    assert_same "$T_ROOT/world" "$T_ROOT/after"
+    assert_same "$FX/state.before" "$FX_STATE"
+    [ ! -e "$FX_STATE.next" ] || fail "state.next is left with the world in place"
+    archive=$(find "$FX_ARCHIVE" -name '*.tar.gz')
+    [ -f "$archive.sha256" ] || fail "the proven archive has no hash file"
+    sleep 1
+
+    STUB_MV='*/season.state' PATH="$FX/stub-mv:$PATH" run_reset
+    assert_failed commit 1
+    [ ! -e "$FX_WORLD" ] || fail "the world is still under its live name"
+    assert_line "$FX_STATE.next" 'season=4'
+    assert_same "$FX/state.before" "$FX_STATE"
+    : > "$FX_CACHE/fake.exit"
+    run_pzs run
+    assert_status 0
+    assert_line "$T_ROOT/stdout" 'run: reset finished (world absent)'
+    assert_line "$FX_STATE" 'season=4'
+}
+
+case_11() {
+    use_fixture c11
+    sed -i 's/^auto_reset=off$/auto_reset=on/' "$FX/config/open.conf"
+    write_state 3 "$(utc_at '-70 days')"
+    head -c 5000 /dev/zero | tr '\0' 'x' > "$FX_CACHE/server-console.txt"
+    : > "$FX_CACHE/fake.slow"
+    : > "$FX_CACHE/fake.cut_log"
+    tree_hash "$FX_WORLD" > "$T_ROOT/world"
+    start_server
+    sleep 0.5
+    run_reset --if-due
+    assert_reset_done
+    assert_line "$FX_CACHE/fake.commands" 'servermsg "Season ends in 0 minutes"'
+}
+
+for number in 1 2 3 4 5 6 7 8 9 10 11; do
     T_CASE="case $number"
     "case_$number"
 done
-pass 9
+pass 11

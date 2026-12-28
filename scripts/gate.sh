@@ -39,11 +39,11 @@ ok G1 'syntax and shellcheck'
 work=$(mktemp -d "${PZ_TEST_TMP:-/var/tmp}/pzs-gate.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 export PZ_GAME_DIR
-tests=(G2:t_render:9 G3:t_run:9 G4:t_reset:9 G5:t_mod:5 G6:t_units:4)
+tests=(G2:t_render:9 G3:t_run:13 G4:t_reset:11 G5:t_mod:5 G6:t_units:4)
 pids=()
 for entry in "${tests[@]}"; do
     IFS=: read -r id name count <<< "$entry"
-    bash "tests/$name.sh" > "$work/$name.log" 2>&1 &
+    timeout -k 10 300 bash "tests/$name.sh" > "$work/$name.log" 2>&1 &
     pids+=("$!")
 done
 failed=
