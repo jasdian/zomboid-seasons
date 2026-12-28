@@ -1,0 +1,16 @@
+[host]
+install = /home/pzuser/pzserver
+cachedir = /home/pzuser/Zomboid
+archive_dir = /home/pzuser/season-archives
+state_dir = /home/pzuser/Zomboid/pzs-state
+xmx = 8g
+steam = 1
+bind_ip =
+stop_timeout = 300
+start_timeout = 600
+warn_seconds = 300
+java_opts =
+
+[ini]
+RCONPort = 27015
+RCONPassword = CHANGE-ME
