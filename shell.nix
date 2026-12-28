@@ -1,10 +1,5 @@
 let
-  rustOverlay = builtins.fetchTarball {
-    url = "https://github.com/oxalica/rust-overlay/archive/0b3a5ad260479f2c9bdadf3ba5b2a4be359cfcdd.tar.gz";
-    sha256 = "1yhnds7765q6r6ik7gr4prrk97ahbfhpfjr1q1z5jr4hrlk0synf";
-  };
-  pkgs = import <nixpkgs> { overlays = [ (import rustOverlay) ]; };
-  muslPkgs = pkgs.pkgsStatic;
+  pkgs = import <nixpkgs> { };
 
   claudeFHS = pkgs.buildFHSEnv {
     name = "claude-fhs";
@@ -40,50 +35,27 @@ let
 in
 
 pkgs.mkShell {
-  nativeBuildInputs = with pkgs; [
-    pkg-config
-    stdenv.cc
-  ];
-
-  buildInputs = with pkgs; [
-    openssl
-    fontconfig
-    muslPkgs.openssl
-  ];
-
   packages = with pkgs; [
-    (rust-bin.stable.latest.default.override {
-      extensions = [ "llvm-tools-preview" ];
-      targets = [ "x86_64-unknown-linux-musl" ];
-    })
-    rust-bin.stable.latest.rust-analyzer
-    rust-bin.stable.latest.rust-src
-    cargo-info
-    cargo-modules
-
-    muslPkgs.stdenv.cc
-
-    curl
+    bash
+    python3
+    lua5_1
+    shellcheck
+    gnutar
+    gzip
+    util-linux
+    coreutils
+    findutils
+    diffutils
+    gnugrep
+    gnused
+    systemd
     git
     ripgrep
+    curl
     claudeFHS
   ];
 
-  RUST_SRC_PATH   = "${pkgs.rust-bin.stable.latest.rust-src}/lib/rustlib/src/rust/library";
-  PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig:${pkgs.fontconfig.dev}/lib/pkgconfig";
-
-  CC_x86_64_unknown_linux_musl = "${muslPkgs.stdenv.cc}/bin/x86_64-unknown-linux-musl-gcc";
-  AR_x86_64_unknown_linux_musl = "${muslPkgs.stdenv.cc}/bin/x86_64-unknown-linux-musl-ar";
-  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "${muslPkgs.stdenv.cc}/bin/x86_64-unknown-linux-musl-gcc";
-
-  OPENSSL_STATIC = "1";
-  OPENSSL_DIR = "${muslPkgs.openssl.dev}";
-  OPENSSL_LIB_DIR = "${muslPkgs.openssl.out}/lib";
-  OPENSSL_INCLUDE_DIR = "${muslPkgs.openssl.dev}/include";
-  OPENSSL_LIB_DIR_x86_64_unknown_linux_musl = "${muslPkgs.openssl.out}/lib";
-  OPENSSL_INCLUDE_DIR_x86_64_unknown_linux_musl = "${muslPkgs.openssl.dev}/include";
-
-shellHook = ''
+  shellHook = ''
   export PATH="$HOME/.local/bin:$PATH"
   CLAUDE_VERSION_CACHE="$HOME/.cache/claude-version"
 
@@ -172,9 +144,7 @@ shellHook = ''
   }
   export -f claude
 
-  echo "Zomboid Seasons dev shell"
-  echo "  glibc:  cargo build --release"
-  echo "  MUSL:   cargo build --release --no-default-features --target x86_64-unknown-linux-musl"
-  echo "  Claude: claude (wrapped with claude-fhs)"
+  echo "Zomboid Seasons open-server dev shell"
+  echo "  gate: PZ_GAME_DIR=<game dir> scripts/gate.sh"
 '';
 }
