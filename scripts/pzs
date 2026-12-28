@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import struct
@@ -57,6 +58,8 @@ RCON_QUIET = 2
 RCON_LIMIT = 1 << 20
 READY_INTERVAL = 5
 PROBE_BYTES = 1 << 20
+PROBE_SECONDS = 2
+FREE_BYTES = 256 << 20
 
 
 class Fail(Exception):
@@ -609,6 +612,10 @@ def launch(args):
     os.makedirs(host["state_dir"], mode=0o700, exist_ok=True)
     reset_lock = take_lock(paths["RESET_LOCK"], True)
     server_lock = take_lock(paths["SERVER_LOCK"], False)
+    deadline = time.monotonic() + PROBE_SECONDS
+    while server_lock is None and time.monotonic() < deadline:
+        time.sleep(0.1)
+        server_lock = take_lock(paths["SERVER_LOCK"], False)
     if server_lock is None:
         raise Fail(75, "run: refused: server.lock is held; a server already runs")
     settle_reset(paths)
@@ -656,21 +663,21 @@ def live_differences(paths, ini, sandbox):
             + compare(sandbox, parse_live_sandbox(read_live(paths, "LIVE_SANDBOX", "live sandbox"))))
 
 
-def change_text(key, live, target):
-    if key in SECRET_KEYS:
+def change_text(key, live, target, host_ini):
+    if key in SECRET_KEYS or key in host_ini:
         return "%s: differs" % key
     return "%s: %s -> %s" % (key, "absent" if live is None else live, target)
 
 
-def report_changes(differences):
+def report_changes(differences, host_ini):
     for key, live, target in differences:
         if live is None:
             print("tick: key not known to the game: %s" % key)
         else:
-            print("tick: change %s" % change_text(key, live, target))
+            print("tick: change %s" % change_text(key, live, target, host_ini))
 
 
-def wait_ready(host, host_ini, label):
+def wait_ready(host, host_ini, label, server_lock=None):
     deadline = time.monotonic() + host["start_timeout"]
     while True:
         try:
@@ -679,22 +686,32 @@ def wait_ready(host, host_ini, label):
             reason = "rcon: no answer to players"
         except Fail as err:
             reason = err.message
+        if server_lock is not None and not server_running(server_lock):
+            raise Fail(4, "%s: FAIL the server does not run" % label)
         if time.monotonic() >= deadline:
             raise Fail(4, "%s: FAIL %s" % (label, reason))
         wait(min(READY_INTERVAL, max(0, deadline - time.monotonic())))
 
 
-def check_next_start(host, paths):
+def check_next_start(host, open_conf, paths):
+    folders = [paths["SERVER_DIR"]]
+    if open_conf["mod"] == "on":
+        folders.append(os.path.join(host["install"], *MOD_PATH[:-1]))
+    folder = folders[0]
     try:
+        java_command(host, open_conf["server_name"])
         check_mod_folder(os.path.join(host["install"], *MOD_PATH))
-        with tempfile.TemporaryFile(prefix=".pzs-", dir=paths["SERVER_DIR"]) as probe:
-            probe.write(b"\0" * PROBE_BYTES)
-            probe.flush()
-            os.fsync(probe.fileno())
+        for folder in folders:
+            if shutil.disk_usage(folder).free < FREE_BYTES:
+                raise Fail(1, "less than %d MiB free in %s" % (FREE_BYTES >> 20, folder))
+            with tempfile.TemporaryFile(prefix=".pzs-", dir=folder) as probe:
+                probe.write(b"\0" * PROBE_BYTES)
+                probe.flush()
+                os.fsync(probe.fileno())
     except Fail as err:
         raise Fail(1, "tick: FAIL no restart, the next start would be refused: %s" % err.message)
     except OSError as err:
-        raise Fail(1, "tick: FAIL no restart, cannot write in %s: %s" % (paths["SERVER_DIR"], err.strerror))
+        raise Fail(1, "tick: FAIL no restart, cannot write in %s: %s" % (folder, err.strerror))
 
 
 def target_digest(differences):
@@ -717,7 +734,7 @@ def cmd_tick(args):
         return 0
     if args.dry_run:
         differences = live_differences(paths, ini, sandbox)
-        report_changes(differences)
+        report_changes(differences, host_ini)
         print("tick: dry-run, nothing done" if differences else "tick: week=%d no change" % week)
         return 0
     wait_ready(host, host_ini, "tick")
@@ -726,13 +743,14 @@ def cmd_tick(args):
     if not differences:
         print("tick: week=%d no change" % week)
         return 0
-    report_changes(differences)
+    report_changes(differences, host_ini)
     if all(live is None for _, live, _ in differences):
         return 1
     if os.path.exists(paths["REJECTED"]) and read_text(paths["REJECTED"], "tick.rejected") == target_digest(differences):
         print("tick: the game refused these values at the last restart; no restart")
         return 1
-    check_next_start(host, paths)
+    check_next_start(host, open_conf, paths)
+    tried = (ini, sandbox)
     try:
         rcon_send(host_ini, 'servermsg "Server restarts in %d minutes: settings change"' % (host["warn_seconds"] // 60))
     except Fail as err:
@@ -747,9 +765,10 @@ def cmd_tick(args):
             os.unlink(paths["REJECTED"])
         print("tick: restarted")
         return 0
-    write_atomic(paths["REJECTED"], target_digest(differences))
+    if tried == (ini, sandbox):
+        write_atomic(paths["REJECTED"], target_digest(differences))
     for difference in differences:
-        print("check: DIFF %s" % change_text(*difference))
+        print("check: DIFF %s" % change_text(*difference, host_ini))
     return 1
 
 
@@ -765,7 +784,7 @@ def cmd_rcon(args):
 
 def cmd_ready(args):
     host, host_ini = load_host(host_path())
-    wait_ready(host, host_ini, "ready")
+    wait_ready(host, host_ini, "ready", layout(host, load_open(conf_dir())["server_name"])["SERVER_LOCK"])
     print("ready: the server answers")
     return 0
 
@@ -801,7 +820,7 @@ def check_live(folder, open_conf):
         lines.append("check: FAIL mod folder does not match mod=%s: %s" % (open_conf["mod"], target))
     if os.path.lexists(os.path.join(paths["WORLD"], "map_sand.bin")):
         lines.append("check: FAIL map_sand.bin is present in the world: %s" % paths["WORLD"])
-    lines += ["check: DIFF %s" % change_text(*difference) for difference in differences]
+    lines += ["check: DIFF %s" % change_text(*difference, host_ini) for difference in differences]
     print("\n".join(lines) if lines else "check: OK live matches week %d" % week)
     return 1 if lines else 0
 
