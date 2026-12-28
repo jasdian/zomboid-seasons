@@ -91,6 +91,9 @@ case_2() {
 
 case_3() {
     use_fixture c3
+    mkdir -p "$FX_CACHE/pzs-state"
+    flock "$FX_CACHE/pzs-state/server.lock" sleep 0.7 &
+    sleep 0.2
     start_server
     wait_ready
     live_hashes > "$T_ROOT/before"

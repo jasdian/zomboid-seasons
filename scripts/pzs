@@ -57,6 +57,7 @@ RCON_QUIET = 2
 RCON_LIMIT = 1 << 20
 READY_INTERVAL = 5
 PROBE_BYTES = 1 << 20
+PROBE_SECONDS = 2
 
 
 class Fail(Exception):
@@ -609,6 +610,10 @@ def launch(args):
     os.makedirs(host["state_dir"], mode=0o700, exist_ok=True)
     reset_lock = take_lock(paths["RESET_LOCK"], True)
     server_lock = take_lock(paths["SERVER_LOCK"], False)
+    deadline = time.monotonic() + PROBE_SECONDS
+    while server_lock is None and time.monotonic() < deadline:
+        time.sleep(0.1)
+        server_lock = take_lock(paths["SERVER_LOCK"], False)
     if server_lock is None:
         raise Fail(75, "run: refused: server.lock is held; a server already runs")
     settle_reset(paths)
