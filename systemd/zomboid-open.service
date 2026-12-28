@@ -1,0 +1,26 @@
+[Unit]
+Description=Project Zomboid open server
+After=network-online.target
+Wants=network-online.target
+Conflicts=zomboid.service zomboid.socket
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=pzuser
+UMask=0077
+Environment=PZ_HOST_CONF=/etc/zomboid-open/host.conf
+ExecStart=/home/pzuser/zomboid-seasons/scripts/pzs run
+ExecStop=-/home/pzuser/zomboid-seasons/scripts/pzs stop
+StandardInput=null
+TimeoutStopSec=360
+SuccessExitStatus=143
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=78
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

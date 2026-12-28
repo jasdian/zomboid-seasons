@@ -1,0 +1,12 @@
+[Unit]
+Description=Project Zomboid open server daily tick
+After=zomboid-open.service
+
+[Service]
+Type=oneshot
+User=pzuser
+UMask=0077
+Environment=PZ_HOST_CONF=/etc/zomboid-open/host.conf
+ExecStart=/home/pzuser/zomboid-seasons/scripts/season-reset.sh --if-due
+ExecStart=/home/pzuser/zomboid-seasons/scripts/pzs tick
+TimeoutStartSec=3h
