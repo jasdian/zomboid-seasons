@@ -873,7 +873,7 @@ def check_rendered(folder, open_conf):
     checks = (
         ({"Open": "true", "Password": "", "DoLuaChecksum": "false" if open_conf["mod"] == "on" else "true"},
          parse_live_ini(texts[0])),
-        ({"VERSION": "6", "DayLength": "4"}, parse_live_sandbox(texts[1])),
+        ({"VERSION": "6", "DayLength": "3"}, parse_live_sandbox(texts[1])),
     )
     for target, found in checks:
         for key, value, wanted in compare(target, found):

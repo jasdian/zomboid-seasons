@@ -1,6 +1,6 @@
 return {
     Version = 6,
-    DayLength = 3,
+    DayLength = 4,
     MinutesPerPage = 2.0,
     StartMonth = 7,
     StartDay = 9,
