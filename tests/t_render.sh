@@ -25,7 +25,7 @@ changed_lines() {
 }
 
 lua_loads() {
-    PZS_LUA_FILE=$1 lua -e 'dofile(os.getenv("PZS_LUA_FILE")) assert(SandboxVars.VERSION == 6 and SandboxVars.DayLength == 9 and SandboxVars.Version == nil)' || fail "lua cannot load $1"
+    PZS_LUA_FILE=$1 lua -e 'dofile(os.getenv("PZS_LUA_FILE")) assert(SandboxVars.VERSION == 6 and SandboxVars.DayLength == 4 and SandboxVars.Version == nil)' || fail "lua cannot load $1"
 }
 
 render_twice() {
@@ -55,7 +55,7 @@ case_1() {
     out=$FX/a1/${FX_NAME}_SandboxVars.lua
     assert_eq 'SandboxVars = {' "$(sed -n 1p "$out")" "line 1"
     assert_eq '    VERSION = 6,' "$(sed -n 2p "$out")" "line 2"
-    assert_line "$out" '    DayLength = 9,'
+    assert_line "$out" '    DayLength = 4,'
     assert_line "$out" '    Farming = 3,'
     assert_line "$out" '        Farming = 1.0'
     assert_line "$out" '        Strength = 2,'
@@ -133,7 +133,7 @@ case_4() {
     cp "$FX/config/sandbox.conf" "$FX/rows"
     printf '1 NoSuchKey 1\n' >> "$FX/config/sandbox.conf"
     assert_refused 1 'unknown sandbox key: NoSuchKey'
-    for row in '1 DayLength nine' '5 Farming 2' '1 DayLength 9' '10 DayLength 9'; do
+    for row in '1 DayLength nine' '5 Farming 2' '1 DayLength 4' '10 DayLength 4'; do
         cp "$FX/rows" "$FX/config/sandbox.conf"
         printf '%s\n' "$row" >> "$FX/config/sandbox.conf"
         assert_refused 1 "bad sandbox row: $row"
@@ -226,7 +226,7 @@ case_6() {
     assert_broken "$ini" 's/$/\r/'
     assert_broken "$ini" 's/^PublicName=.*/PublicName=\xc3\xb3/'
     assert_broken "$lua" 's/VERSION = 6,/VERSION = 5,/'
-    assert_broken "$lua" 's/DayLength = 9,/DayLength = 4,/'
+    assert_broken "$lua" 's/DayLength = 4,/DayLength = 9,/'
     rm -- "$FX/broken/$lua"
     run_pzs check --rendered "$FX/broken"
     assert_status 1

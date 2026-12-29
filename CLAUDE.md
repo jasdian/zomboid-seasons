@@ -52,7 +52,7 @@ Run the gate before each commit. Judge it by its exit code. `PZ_GAME_DIR` is the
 ## Facts of the game (42.23.0)
 
 - The server writes `<name>.ini` and `<name>_SandboxVars.lua` again at each start. Compare parsed values, never bytes.
-- The sandbox file needs `VERSION = 6`. Without it the game reads `DayLength = 9` as real time.
+- The sandbox file needs `VERSION = 6`. Without it the game converts `DayLength` from the old numbering.
 - `ResetID`, `ServerPlayerID` and `Seed` come from the live ini. The game makes them.
 - `getFileReader` and `getFileWriter` throw for Lua files inside the game folder. The mod keeps its state in ModData.
 - Accounts, bans and roles are in `<cachedir>/db/<name>.db`. A reset keeps that file.
