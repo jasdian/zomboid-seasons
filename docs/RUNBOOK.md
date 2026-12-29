@@ -407,7 +407,7 @@ If they differ, it warns the players, waits 5 minutes and restarts the server on
 | Claims stop fire | `config/server.ini` | `SafehouseAllowFire=false` | `true`: fire can burn a claimed base. |
 | Claim after one game day | `config/server.ini` | `SafehouseDaySurvivedToClaim=1` | `0`: a new character can claim at once. |
 | Unused claim ends after 720 hours | `config/server.ini` | `SafeHouseRemovalTime=720` | `144` is the advice for a public server. It frees unused bases after 6 real days. |
-| No fire, except campfires | `config/server.ini` | `NoFire=true` | `false`: a stranger can burn a base. |
+| Fire on | `config/server.ini` | `NoFire=false` | `true`: no fire at all, except campfires. Molotovs then do nothing. |
 | Sledgehammer only in your own safehouse | `config/server.ini` | `SledgehammerOnlyInSafehouse=true` | `false`: a stranger can break a base. |
 | Server shows in the public list | `config/server.ini` | `Public=true` | `false`: not in the in-game list. With Steam on, it stays in the Steam browser. |
 | Names use ASCII letters only | `config/server.ini` | no line; add `AllowNonAsciiUsername=true` | Players can then use letters such as `L` with a stroke. The admin commands are harder to type. |
@@ -876,7 +876,8 @@ Do these tests with a real client. Each item names the thing to look at. Items 1
    `SafetySystem=false`).
 9. Claim a safehouse. Expected: refused before one game day survived, and accepted after it. A non-member cannot take loot from
    it. The claim is still there after you join again.
-10. Use a molotov or a lighter on a building. Expected: the building does not burn. A campfire works (`NoFire=true`).
+10. Use a molotov on a building with no claim. Expected: it burns (`NoFire=false`). Use one on a claimed safehouse. Expected: it
+    does not burn (`SafehouseAllowFire=false`).
 11. Destroy a wall outside your safehouse with a sledgehammer. Expected: refused.
 12. Measure the day length. Expected: one game hour takes 15 real minutes (`DayLength = 9`, `VERSION = 6`).
 13. Leave the server empty for one real hour. Expected: the clock moved four game hours (`PauseEmpty=false`). The hunger of a
