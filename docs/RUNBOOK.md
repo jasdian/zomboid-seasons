@@ -399,7 +399,7 @@ If they differ, it warns the players, waits 5 minutes and restarts the server on
 | Mod part: kill counter | `mod/ZomboidSeasons/media/lua/server/ZomboidSeasons/Config.lua` | `parts = { KillCounter = true }` | `false`: the mod does not count kills. |
 | Starter kit | `config/server.ini` | `SpawnItems=...` | An empty value gives no kit. Do not put a space in the list. |
 | Player damage on | `config/server.ini` | `PVP=true` | `false`: no player can hurt a different player. |
-| PVP mode for each player | `config/server.ini` | `SafetySystem=true` | `false`: every player is always in PVP mode. |
+| No PVP switch for a player | `config/server.ini` | `SafetySystem=false` | `true`: each player has a PVP switch. Two players with the switch off cannot hurt each other. |
 | 16 players | `config/server.ini` | `MaxPlayers=16` | For `32`, also increase `xmx` in the host file. |
 | 2 names per Steam user | `config/server.ini` | `MaxAccountsPerUser=2` | `1`: a player with a lost password needs you. `0`: no limit. |
 | Safehouse claims on | `config/server.ini` | `PlayerSafehouse=true` | `false`: nobody can claim a base. |
@@ -872,8 +872,8 @@ Do these tests with a real client. Each item names the thing to look at. Items 1
 5. With Steam on, create a third name from one Steam account. Expected: refused (`MaxAccountsPerUser=2`).
 6. Look at the in-game public list. Expected: the server shows as `Zomboid Seasons Open` (`Public=true`).
 7. Make a new character. Expected: it holds a water bottle, tinned beans and two bandages (`SpawnItems`).
-8. Hit another player while both are out of PVP mode. Expected: no damage (`SafetySystem=true`). Turn PVP mode on for one of
-   the two players and hit again. Expected: damage (`PVP=true`).
+8. Hit another player with a new character. Expected: damage, and no PVP switch on the screen (`PVP=true`,
+   `SafetySystem=false`).
 9. Claim a safehouse. Expected: refused before one game day survived, and accepted after it. A non-member cannot take loot from
    it. The claim is still there after you join again.
 10. Use a molotov or a lighter on a building. Expected: the building does not burn. A campfire works (`NoFire=true`).
