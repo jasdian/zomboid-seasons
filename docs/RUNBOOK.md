@@ -403,12 +403,12 @@ If they differ, it warns the players, waits 5 minutes and restarts the server on
 | 16 players | `config/server.ini` | `MaxPlayers=16` | For `32`, also increase `xmx` in the host file. |
 | 2 names per Steam user | `config/server.ini` | `MaxAccountsPerUser=2` | `1`: a player with a lost password needs you. `0`: no limit. |
 | Safehouse claims on | `config/server.ini` | `PlayerSafehouse=true` | `false`: nobody can claim a base. |
-| Claims protect loot | `config/server.ini` | `SafehouseAllowLoot=false` | `true`: a stranger can take items from a claimed base. |
+| Raids: loot in a claimed base | `config/server.ini` | `SafehouseAllowLoot=true` | `false`: a stranger cannot take items from a claimed base. |
 | Claims stop fire | `config/server.ini` | `SafehouseAllowFire=false` | `true`: fire can burn a claimed base. |
 | Claim after one game day | `config/server.ini` | `SafehouseDaySurvivedToClaim=1` | `0`: a new character can claim at once. |
 | Unused claim ends after 720 hours | `config/server.ini` | `SafeHouseRemovalTime=720` | `144` is the advice for a public server. It frees unused bases after 6 real days. |
 | Fire on | `config/server.ini` | `NoFire=false` | `true`: no fire at all, except campfires. Molotovs then do nothing. |
-| Sledgehammer only in your own safehouse | `config/server.ini` | `SledgehammerOnlyInSafehouse=true` | `false`: a stranger can break a base. |
+| Raids: sledgehammer works everywhere | `config/server.ini` | `SledgehammerOnlyInSafehouse=false` | `true`: it works only in your own safehouse. With `false`, a stranger can break a claimed base, also while its owner is offline. |
 | Server shows in the public list | `config/server.ini` | `Public=true` | `false`: not in the in-game list. With Steam on, it stays in the Steam browser. |
 | Names use ASCII letters only | `config/server.ini` | no line; add `AllowNonAsciiUsername=true` | Players can then use letters such as `L` with a stroke. The admin commands are harder to type. |
 | Server name and save folder | `config/open.conf` | `server_name=zomboid-open` | A new name starts with a new world and no accounts. Read the warning below. |
@@ -874,11 +874,12 @@ Do these tests with a real client. Each item names the thing to look at. Items 1
 7. Make a new character. Expected: it holds a water bottle, tinned beans and two bandages (`SpawnItems`).
 8. Hit another player with a new character. Expected: damage, and no PVP switch on the screen (`PVP=true`,
    `SafetySystem=false`).
-9. Claim a safehouse. Expected: refused before one game day survived, and accepted after it. A non-member cannot take loot from
-   it. The claim is still there after you join again.
+9. Claim a safehouse. Expected: refused before one game day survived, and accepted after it. A non-member can take loot from
+   it (`SafehouseAllowLoot=true`). The claim is still there after you join again.
 10. Use a molotov on a building with no claim. Expected: it burns (`NoFire=false`). Use one on a claimed safehouse. Expected: it
     does not burn (`SafehouseAllowFire=false`).
-11. Destroy a wall outside your safehouse with a sledgehammer. Expected: refused.
+11. Destroy a wall of a safehouse that a different player claimed, with a sledgehammer. Expected: the wall breaks
+    (`SledgehammerOnlyInSafehouse=false`).
 12. Measure the day length. Expected: one game hour takes 15 real minutes (`DayLength = 9`, `VERSION = 6`).
 13. Leave the server empty for one real hour. Expected: the clock moved four game hours (`PauseEmpty=false`). The hunger of a
     logged-out character did not change. No sleep option exists.
