@@ -881,7 +881,7 @@ Do these tests with a real client. Each item names the thing to look at. Items 1
 11. Destroy a wall of a safehouse that a different player claimed, with a sledgehammer. Expected: the wall breaks
     (`SledgehammerOnlyInSafehouse=false`).
 12. Measure the day length. Expected: one game hour takes 3 minutes 45 seconds (`DayLength = 4`, `VERSION = 6`).
-13. Leave the server empty for one real hour. Expected: the clock moved four game hours (`PauseEmpty=false`). The hunger of a
+13. Leave the server empty for one real hour. Expected: the clock did not move (`PauseEmpty=true`). The hunger of a
     logged-out character did not change. No sleep option exists.
 14. Use a throwaway copy with both shutoff days set to 1. Expected: power and water stop. Then set 28 and 36 again and make a
     new world (document test 2).
