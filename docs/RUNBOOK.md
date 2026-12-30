@@ -870,7 +870,7 @@ Do these tests with a real client. Each item names the thing to look at. Items 1
    its first password.
 4. Join with an unmodified client. Expected: no checksum kick (`mod=off`, `DoLuaChecksum=true`).
 5. With Steam on, create a third name from one Steam account. Expected: refused (`MaxAccountsPerUser=2`).
-6. Look at the in-game public list. Expected: the server shows as `Zomboid Seasons Open` (`Public=true`).
+6. Look at the in-game public list. Expected: the server shows as `PvP NO RULES Wildwest ...` (`Public=true`). Type `Wildwest` in the filter box.
 7. Make a new character. Expected: it holds a water bottle, tinned beans and two bandages (`SpawnItems`).
 8. Hit another player with a new character. Expected: damage, and no PVP switch on the screen (`PVP=true`,
    `SafetySystem=false`).
