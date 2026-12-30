@@ -14,6 +14,10 @@ return {
     GeneratorFuelConsumption = 0.1,
     PlantResilience = 3,
     AnimalMetaStatsModifier = 4,
+    AnimalPregnancyTime = 4,
+    AnimalEggHatch = 4,
+    CompostTime = 2,
+    FarmingSpeedNew = 1.0,
     ZombieLore = {
         Speed = 4,
         SprinterPercentage = 0,
