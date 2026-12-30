@@ -57,7 +57,7 @@ case_1() {
     assert_eq '    VERSION = 6,' "$(sed -n 2p "$out")" "line 2"
     assert_line "$out" '    DayLength = 3,'
     assert_line "$out" '    Farming = 3,'
-    assert_line "$out" '        Farming = 1.0'
+    assert_line "$out" '        Farming = 2.5'
     assert_line "$out" '        Strength = 2,'
     assert_line "$out" '        Strength = 3.0,'
     assert_line "$out" '        GlobalToggle = false,'
